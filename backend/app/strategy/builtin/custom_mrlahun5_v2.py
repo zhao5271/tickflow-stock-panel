@@ -20,7 +20,7 @@ META = {
         {"id": "float_cap_min", "label": "最小流通市值(亿元)", "type": "float", "default": 50.0, "min": 10.0, "max": 500.0, "step": 5.0},
         {"id": "float_cap_max", "label": "最大流通市值(亿元)", "type": "float", "default": 200.0, "min": 20.0, "max": 1000.0, "step": 10.0},
         {"id": "max_high_pullback", "label": "截点价距当日高点最大回撤(%)", "type": "float", "default": 1.5, "min": 0.0, "max": 5.0, "step": 0.1},
-        {"id": "max_position_amount", "label": "单标的最大计划金额(元)", "type": "float", "default": 4000.0, "min": 1000.0, "max": 1000000.0, "step": 100.0},
+        {"id": "max_position_amount", "label": "单标的最大计划金额(元，0 不限制)", "type": "float", "default": 0.0, "min": 0.0, "max": 1000000.0, "step": 100.0},
         {"id": "lot_size", "label": "每手股数", "type": "int", "default": 100, "min": 100, "max": 1000, "step": 100},
     ],
     "basic_filter": {
@@ -80,7 +80,7 @@ def filter_history(df: pl.DataFrame, params: dict) -> pl.DataFrame:
     float_cap_min = float(params.get("float_cap_min", 50.0)) * 1e8
     float_cap_max = float(params.get("float_cap_max", 200.0)) * 1e8
     max_high_pullback = float(params.get("max_high_pullback", 1.5)) / 100.0
-    max_position_amount = float(params.get("max_position_amount", 4000.0))
+    max_position_amount = float(params.get("max_position_amount", 0.0))
     lot_size = int(params.get("lot_size", 100))
 
     hist = (
@@ -118,16 +118,20 @@ def filter_history(df: pl.DataFrame, params: dict) -> pl.DataFrame:
         & (pl.col("close") > pl.col("_cutoff_typical_price"))
         & (pl.col("close") >= pl.col("high") * (1.0 - max_high_pullback))
     ).fill_null(False)
+    lot_amount_ok = (
+        (pl.col("close") * lot_size) <= max_position_amount
+        if max_position_amount > 0
+        else pl.lit(True)
+    )
 
     return hist.filter(
         pl.col("change_pct").is_between(change_min, change_max, closed="both")
         & pl.col("turnover_rate").is_between(turnover_min, turnover_max, closed="both")
         & pl.col("vol_ratio_5d").is_between(volume_ratio_min, volume_ratio_max, closed="both")
         & pl.col("_float_market_cap").is_between(float_cap_min, float_cap_max, closed="both")
-        & ((pl.col("close") * lot_size) <= max_position_amount)
+        & lot_amount_ok
         & trend_ok
         & (pl.col("_limit_up_in_15d") >= 1).fill_null(False)
         & tail_strength_ok
         & pl.col("signal_volume_surge").fill_null(False)
     )
-
