@@ -212,14 +212,15 @@ class QuoteService:
         self._save_enabled(True)
         logger.info("行情服务已启动, 轮询间隔 %.1fs", self._interval)
 
-    def stop(self) -> None:
-        """停止后台行情轮询线程。"""
+    def stop(self, *, persist: bool = False) -> None:
+        """停止后台线程; 仅用户主动关闭时持久化开关。"""
         self._running = False
         self._enabled = False
         if self._thread:
             self._thread.join(timeout=10)
             self._thread = None
-        self._save_enabled(False)
+        if persist:
+            self._save_enabled(False)
         logger.info("行情服务已停止")
 
     def enable(self) -> bool:
@@ -244,7 +245,7 @@ class QuoteService:
 
     def disable(self) -> None:
         """关闭自动行情。"""
-        self.stop()
+        self.stop(persist=True)
         logger.info("行情服务已关闭")
 
     # ================================================================
@@ -1074,6 +1075,100 @@ class QuoteService:
 
         except Exception as e:  # noqa: BLE001
             logger.warning("监控评估失败: %s", e)
+
+    def evaluate_close_monitors(self) -> int:
+        """盘后 enriched 刷新完成后评估收盘确认规则并投递通知。"""
+        if not self._app_state:
+            return 0
+        engine = getattr(self._app_state, "monitor_engine", None)
+        if engine is None or engine.rule_count == 0:
+            return 0
+        if not any(
+            rule.get("evaluation_mode") == "close"
+            for rule in engine.rules.values()
+        ):
+            return 0
+
+        enriched_today, enriched_date = self.get_enriched_today()
+        if enriched_today.is_empty() or enriched_date != cn_today():
+            logger.warning(
+                "收盘监控跳过: enriched 快照日期 %s 非当日 %s",
+                enriched_date,
+                cn_today(),
+            )
+            return 0
+
+        try:
+            inst_df = self._app_state.repo.get_instruments()
+            if not inst_df.is_empty() and {"symbol", "name"}.issubset(inst_df.columns):
+                engine.set_name_map(
+                    {
+                        row["symbol"]: row["name"]
+                        for row in inst_df.select(["symbol", "name"]).iter_rows(named=True)
+                        if row.get("name")
+                    }
+                )
+        except Exception as exc:
+            logger.debug("收盘监控 name_map 构建失败: %s", exc)
+
+        rule_events = engine.evaluate(
+            enriched_today,
+            asset_type="stock",
+            evaluation_mode="close",
+            trade_date=str(enriched_date),
+        )
+        if engine.has_asset_rules("etf") and self._repo is not None:
+            try:
+                etf_enriched, etf_date = self._repo.get_enriched_latest_asset(
+                    "etf", refresh=False,
+                )
+                if not etf_enriched.is_empty() and etf_date == enriched_date:
+                    rule_events.extend(
+                        engine.evaluate(
+                            etf_enriched,
+                            asset_type="etf",
+                            reset_strategy_results=False,
+                            evaluation_mode="close",
+                            trade_date=str(enriched_date),
+                        )
+                    )
+            except Exception as exc:
+                logger.warning("ETF 收盘监控评估失败: %s", exc)
+        if not rule_events:
+            return 0
+
+        try:
+            from app.services import alert_store
+
+            alert_store.append_many(self._app_state.repo.store.data_dir, rule_events)
+        except Exception as exc:
+            logger.warning("收盘告警落盘失败: %s", exc)
+
+        alerts = [
+            {
+                "source": event["source"],
+                "type": event["type"],
+                "rule_id": event.get("rule_id"),
+                "strategy_id": None,
+                "symbol": event["symbol"],
+                "name": event["name"],
+                "message": event["message"],
+                "price": event["price"],
+                "change_pct": event["change_pct"],
+                "signals": event["signals"],
+                "severity": event.get("severity", "info"),
+                "conditions": event.get("conditions") or [],
+                "logic": event.get("logic") or "and",
+                "evaluation_mode": "close",
+            }
+            for event in rule_events
+        ]
+        self._enrich_alerts_ext(alerts)
+        self._broadcast_alerts(alerts)
+        self._maybe_send_system_notifications(alerts)
+        self._maybe_send_webhook(rule_events, engine)
+        logger.info("收盘监控评估完成: %d 条通知", len(rule_events))
+        return len(rule_events)
 
     def _enrich_alerts_ext(self, alerts: list[dict]) -> None:
         """就地给告警事件按 symbol 追加行业/概念 ext 字段。

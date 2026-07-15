@@ -9,7 +9,7 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
-from app.strategy import monitor_rules
+from app.strategy import monitor_rules, monitor_state
 
 router = APIRouter(prefix="/api/monitor-rules", tags=["monitor-rules"])
 
@@ -49,6 +49,8 @@ class RuleModel(BaseModel):
     logic: str = "and"        # and | or
     cooldown_seconds: int = 3600
     severity: str = "info"    # info | warn | critical
+    evaluation_mode: str = "intraday"  # intraday | close
+    trigger_policy: str = "edge"       # edge | daily
     webhook_url: str = ""     # Webhook 推送地址 (推送到 QMT 等外部软件, 待定)
     webhook_enabled: bool = False  # 兼容老规则 (已由 webhook_channels 取代, 仅做向后兼容读)
     webhook_channels: list[str] = []  # 命中时推送的外部渠道 (合法值 'feishu' | 'wecom')
@@ -56,6 +58,19 @@ class RuleModel(BaseModel):
     # ladder 专属 (连板梯队封单监控)
     metric: str = "sealed_vol"   # sealed_vol=封单量(手) | sealed_amount=封单额(元)
     threshold: float = 0         # 封单 <= 此值时报警 (原始单位: 量=手, 额=元)
+
+
+class BatchRulesModel(BaseModel):
+    rules: list[RuleModel]
+
+
+def _channel_status() -> dict:
+    from app.services import preferences
+
+    return {
+        "feishu": {"configured": bool(preferences.get_feishu_webhook_url())},
+        "wecom": {"configured": bool(preferences.get_wecom_webhook_url())},
+    }
 
 
 def _validate_research_gate(request: Request, rule: dict) -> None:
@@ -74,12 +89,57 @@ def _validate_research_gate(request: Request, rule: dict) -> None:
     except ResearchError as exc:
         raise HTTPException(
             status_code=409,
-            detail={
-                "code": exc.code,
-                "rule_id": rule.get("id"),
-                "message": exc.message,
-            },
+            detail={"code": exc.code, "rule_id": rule.get("id"), "message": exc.message},
         ) from exc
+
+
+def _prepare_batch(request: Request, req: BatchRulesModel) -> tuple[list[dict], list[dict]]:
+    if not req.rules:
+        raise HTTPException(status_code=400, detail={"code": "INVALID_RULE", "message": "rules 不能为空"})
+    if len(req.rules) > 50:
+        raise HTTPException(status_code=400, detail={"code": "INVALID_RULE", "message": "单次最多 50 条规则"})
+
+    statuses = _channel_status()
+    seen: set[str] = set()
+    prepared: list[dict] = []
+    results: list[dict] = []
+    for model in req.rules:
+        rule = monitor_rules.normalize(model.model_dump())
+        rule_id = rule["id"]
+        if rule_id in seen:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "BATCH_CONFLICT", "message": f"批次内规则 id 重复: {rule_id}"},
+            )
+        seen.add(rule_id)
+        try:
+            monitor_rules.validate(rule)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "INVALID_RULE", "rule_id": rule_id, "message": str(exc)},
+            ) from exc
+        _validate_research_gate(request, rule)
+
+        for channel in rule.get("webhook_channels", []):
+            if not statuses.get(channel, {}).get("configured"):
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "CHANNEL_NOT_CONFIGURED",
+                        "channel": channel,
+                        "rule_id": rule_id,
+                        "message": f"通知渠道未配置: {channel}",
+                    },
+                )
+
+        existing = monitor_rules.load_one(_data_dir(request), rule_id)
+        if existing and existing.get("created_at"):
+            rule["created_at"] = existing["created_at"]
+        status = "created" if existing is None else ("unchanged" if existing == rule else "updated")
+        prepared.append(rule)
+        results.append({"id": rule_id, "status": status})
+    return prepared, results
 
 
 # ── 字段选项 ─────────────────────────────────────────────
@@ -154,6 +214,54 @@ def list_rules(request: Request):
     return {"rules": rules}
 
 
+@router.get("/notification-status")
+def notification_status(request: Request):
+    from app.services import preferences
+
+    engine = getattr(request.app.state, "monitor_engine", None)
+    quote_service = getattr(request.app.state, "quote_service", None)
+    return {
+        "channels": _channel_status(),
+        "engine": {
+            "available": engine is not None,
+            "rule_count": engine.rule_count if engine is not None else 0,
+        },
+        "realtime": {
+            "enabled": preferences.get_realtime_quotes_enabled(),
+            "allowed": quote_service.is_realtime_allowed() if quote_service else False,
+            "mode": quote_service.realtime_mode() if quote_service else None,
+        },
+    }
+
+
+@router.post("/batch/validate")
+def validate_batch(req: BatchRulesModel, request: Request):
+    rules, results = _prepare_batch(request, req)
+    return {"ok": True, "rules": rules, "results": results}
+
+
+@router.post("/batch")
+def save_batch(req: BatchRulesModel, request: Request):
+    rules, results = _prepare_batch(request, req)
+    changed_ids = [item["id"] for item in results if item["status"] != "unchanged"]
+    try:
+        monitor_rules.save_many(_data_dir(request), rules)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail={"code": "BATCH_WRITE_FAILED", "message": str(exc)},
+        ) from exc
+
+    engine = getattr(request.app.state, "monitor_engine", None)
+    for rule_id in changed_ids:
+        if engine is not None:
+            engine.reset_rule_state(rule_id)
+        else:
+            monitor_state.clear_rule(_data_dir(request), rule_id)
+    _sync_engine(request)
+    return {"ok": True, "results": results}
+
+
 # ── 新建 / 更新 ────────────────────────────────────────
 @router.post("")
 def save_rule(req: RuleModel, request: Request):
@@ -175,9 +283,15 @@ def save_rule(req: RuleModel, request: Request):
     try:
         monitor_rules.validate(rule)
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=str(e)) from e
     _validate_research_gate(request, rule)
     monitor_rules.save_one(_data_dir(request), rule)
+    if existing != rule:
+        engine = getattr(request.app.state, "monitor_engine", None)
+        if engine is not None:
+            engine.reset_rule_state(rule["id"])
+        else:
+            monitor_state.clear_rule(_data_dir(request), rule["id"])
     _sync_engine(request)
     return {"ok": True, "rule": rule}
 
@@ -190,6 +304,11 @@ def delete_rule(rule_id: str, request: Request):
     deleted = monitor_rules.delete_one(_data_dir(request), rule_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="规则不存在")
+    engine = getattr(request.app.state, "monitor_engine", None)
+    if engine is not None:
+        engine.reset_rule_state(rule_id)
+    else:
+        monitor_state.clear_rule(_data_dir(request), rule_id)
     _sync_engine(request)
     return {"ok": True}
 

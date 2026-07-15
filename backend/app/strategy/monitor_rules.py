@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -32,6 +34,8 @@ LOGICS = {"and", "or"}
 DIRECTIONS = {"entry", "exit", "both"}
 SEVERITIES = {"info", "warn", "critical"}
 OPS = {">", ">=", "<", "<=", "==", "!="}
+EVALUATION_MODES = {"intraday", "close"}
+TRIGGER_POLICIES = {"edge", "daily"}
 # ladder 规则: 封单监控的指标 (量=手, 额=元)
 LADDER_METRICS = {"sealed_vol", "sealed_amount"}
 # ladder 规则: 方向 (up=涨停炸板预警, down=跌停翘板预警)
@@ -79,6 +83,34 @@ def save_one(data_dir: Path, rule: dict) -> None:
     p = _path(data_dir, rule["id"])
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps(rule, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def save_many(data_dir: Path, rules: list[dict]) -> None:
+    """批量写入规则; 失败时恢复本批次开始前的文件内容。"""
+    directory = _dir(data_dir)
+    backups: dict[Path, bytes | None] = {}
+    staged: list[tuple[Path, Path]] = []
+    try:
+        for rule in rules:
+            target = _path(data_dir, rule["id"])
+            backups[target] = target.read_bytes() if target.exists() else None
+            temp = directory / f".{rule['id']}.{uuid.uuid4().hex}.tmp"
+            temp.write_text(
+                json.dumps(rule, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            staged.append((temp, target))
+        for temp, target in staged:
+            os.replace(temp, target)
+    except Exception:
+        for target, content in backups.items():
+            if content is None:
+                target.unlink(missing_ok=True)
+            else:
+                target.write_bytes(content)
+        raise
+    finally:
+        for temp, _ in staged:
+            temp.unlink(missing_ok=True)
 
 
 def delete_one(data_dir: Path, rule_id: str) -> bool:
@@ -166,6 +198,10 @@ def validate(rule: dict) -> None:
     cd = rule.get("cooldown_seconds", 3600)
     if not isinstance(cd, int) or cd < 0:
         raise ValueError("cooldown_seconds 必须是非负整数")
+    if rule.get("evaluation_mode", "intraday") not in EVALUATION_MODES:
+        raise ValueError(f"evaluation_mode 必须是 {EVALUATION_MODES} 之一")
+    if rule.get("trigger_policy", "edge") not in TRIGGER_POLICIES:
+        raise ValueError(f"trigger_policy 必须是 {TRIGGER_POLICIES} 之一")
 
 
 def normalize(rule: dict) -> dict:
@@ -186,6 +222,8 @@ def normalize(rule: dict) -> dict:
     r.setdefault("logic", "and")
     r.setdefault("cooldown_seconds", 3600)
     r.setdefault("severity", "info")
+    r.setdefault("evaluation_mode", "intraday")
+    r.setdefault("trigger_policy", "edge")
     r.setdefault("message", "")
     r.setdefault("webhook_url", "")
     r.setdefault("webhook_enabled", False)

@@ -143,7 +143,7 @@ adv_600105_above_5117_close
 
 ## 兼容与迁移
 
-- 旧规则缺少新字段时按 `evaluation_mode=intraday`、`trigger_policy=edge` 读取。
+- 旧规则缺少新字段时按 `evaluation_mode=intraday` 读取，并保留原 cooldown 触发行为；通过 API 新建或再次编辑后写入 `trigger_policy=edge`。这样避免升级后现有规则突然改变通知语义。
 - 不批量改写旧规则文件；规则下次被编辑时再写入默认字段。
 - 保留 `webhook_enabled` 的现有兼容逻辑，Skill 只写 `webhook_channels`。
 - 前端继续使用现有单条 CRUD；后续可选择接入批量接口，不作为本次交付前提。

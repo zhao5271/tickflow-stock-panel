@@ -21,8 +21,9 @@ from typing import Any, Callable
 import polars as pl
 
 from app.market_time import cn_today
-from app.strategy.custom_signals import _OP_BUILDERS  # type: ignore  # 复用运算符构造器
 from app.strategy import config as _strategy_config
+from app.strategy import monitor_state as _monitor_state
+from app.strategy.custom_signals import _OP_BUILDERS  # type: ignore  # 复用运算符构造器
 
 logger = logging.getLogger(__name__)
 
@@ -330,6 +331,8 @@ class MonitorRuleEngine:
         self._strategy_pools: dict[str, set[str]] = {}
         # 数据目录 (用于加载策略 overrides)
         self._data_dir = None
+        self._trigger_state: dict[str, dict] = {}
+        self._trigger_state_dirty = False
         # 历史窗口加载器: (target_date, lookback_days) → 多日 enriched DataFrame。
         # 用于声明 filter_history 的策略 (如反包), 实时监控时拼历史窗口 + 今日行情跑选股。
         # 为 None 时, filter_history 策略仍会被跳过 (保持旧行为, 不破坏无历史场景)。
@@ -354,6 +357,18 @@ class MonitorRuleEngine:
     def set_data_dir(self, data_dir) -> None:
         """注入数据目录, 用于加载策略的用户覆盖配置。"""
         self._data_dir = data_dir
+        self._trigger_state = _monitor_state.load(data_dir)
+
+    def reset_rule_state(self, rule_id: str) -> None:
+        """清理规则变更或删除后残留的边沿/每日触发状态。"""
+        prefix = f"{rule_id}|"
+        self._trigger_state = {
+            key: value
+            for key, value in self._trigger_state.items()
+            if not key.startswith(prefix)
+        }
+        if self._data_dir is not None:
+            _monitor_state.clear_rule(self._data_dir, rule_id)
 
     def set_history_loader(self, fn) -> None:
         """注入历史窗口加载器, 用于声明 filter_history 的策略跑实时监控。
@@ -458,7 +473,9 @@ class MonitorRuleEngine:
         )
 
     def evaluate(self, df: pl.DataFrame, asset_type: str = "stock",
-                 reset_strategy_results: bool = True) -> list[dict]:
+                 reset_strategy_results: bool = True,
+                 evaluation_mode: str = "intraday",
+                 trade_date: str | None = None) -> list[dict]:
         """行情更新后评估规则。
 
         按 asset_type 只评估匹配资产类型的规则; ETF 规则应传 ETF enriched 快照。
@@ -469,6 +486,8 @@ class MonitorRuleEngine:
             df: 实时 enriched 数据 (含 signal_/csg_/指标列)
             asset_type: 只评估该资产类型的规则 (默认 stock, 向后兼容)
             reset_strategy_results: 是否重置策略结果缓存 (多轮评估时仅首轮 True)
+            evaluation_mode: 只评估 intraday 或 close 规则
+            trade_date: close/daily 去重使用的交易日, 缺省为北京时间当天
         Returns:
             触发的 AlertEvent dict 列表 (含 ts/rule_id/source/type/symbol/...)
         """
@@ -476,6 +495,7 @@ class MonitorRuleEngine:
             return []
 
         now = time.time()
+        resolved_trade_date = trade_date or str(cn_today())
         events: list[dict] = []
         # 原子化: reset 轮 (股票轮) 时先把本轮结果写到临时容器, 算完后一次性替换
         # _latest_strategy_results。这样 /cached 并发读取永远拿到完整结果,
@@ -490,18 +510,37 @@ class MonitorRuleEngine:
         for rule_id, rule in list(self._rules.items()):
             if rule.get("asset_type", "stock") != asset_type:
                 continue
+            if rule.get("evaluation_mode", "intraday") != evaluation_mode:
+                continue
             try:
-                events.extend(self._evaluate_rule(df, rule, now))
+                events.extend(
+                    self._evaluate_rule(
+                        df, rule, now, evaluation_mode, resolved_trade_date,
+                    )
+                )
             except Exception as e:
                 logger.warning("规则评估失败 %s: %s", rule_id, e)
 
         # 一次性提交本轮结果 (原子替换): /cached 读方要么拿到上一轮完整结果,
         # 要么拿到本轮完整结果, 不会读到空中间态。
         self._latest_strategy_results = self._building_strategy_results
+        if self._trigger_state_dirty and self._data_dir is not None:
+            try:
+                _monitor_state.save(self._data_dir, self._trigger_state)
+                self._trigger_state_dirty = False
+            except Exception as e:
+                logger.warning("monitor state save failed: %s", e)
 
         return events
 
-    def _evaluate_rule(self, df: pl.DataFrame, rule: dict, now: float) -> list[dict]:
+    def _evaluate_rule(
+        self,
+        df: pl.DataFrame,
+        rule: dict,
+        now: float,
+        evaluation_mode: str,
+        trade_date: str,
+    ) -> list[dict]:
         """评估单条规则,返回触发的 events。"""
         # 1. 按 scope 过滤作用域
         scoped = self._apply_scope(df, rule)
@@ -524,6 +563,26 @@ class MonitorRuleEngine:
             for sym, name, price, pct, hit_sigs in self._match_conditions(scoped, rule):
                 hit_rows.append((rtype, sym, name, price, pct, hit_sigs))
 
+        trigger_policy = rule.get("trigger_policy", "cooldown")
+        if rtype not in {"strategy", "ladder"} and trigger_policy in {"edge", "daily"}:
+            hit_by_symbol = {row[1]: row for row in hit_rows}
+            eligible: list[tuple[str, str, Any, Any, Any, list[str]]] = []
+            for sym in scoped.get_column("symbol").to_list():
+                state_key = _monitor_state.key(rule["id"], str(sym))
+                state = dict(self._trigger_state.get(state_key, {}))
+                matched = sym in hit_by_symbol
+                if trigger_policy == "edge":
+                    previous = state.get("matched")
+                    if previous is False and matched:
+                        eligible.append(hit_by_symbol[sym])
+                    if previous is None or previous != matched:
+                        state["matched"] = matched
+                        self._trigger_state[state_key] = state
+                        self._trigger_state_dirty = True
+                elif matched and state.get("last_trigger_trade_date") != trade_date:
+                    eligible.append(hit_by_symbol[sym])
+            hit_rows = eligible
+
         if not hit_rows:
             return []
 
@@ -544,6 +603,12 @@ class MonitorRuleEngine:
             if last is not None and (now - last) < cooldown:
                 continue  # 冷却期内, 跳过
             self._last_fire[key] = now
+            if trigger_policy == "daily" and not is_batch:
+                state_key = _monitor_state.key(rule["id"], sym)
+                state = dict(self._trigger_state.get(state_key, {}))
+                state["last_trigger_trade_date"] = trade_date
+                self._trigger_state[state_key] = state
+                self._trigger_state_dirty = True
 
             # 批量事件: name 存放预构建的消息文本
             if is_batch:
@@ -570,6 +635,7 @@ class MonitorRuleEngine:
                 "change_pct": pct,
                 "signals": hit_sigs,
                 "severity": severity,
+                "evaluation_mode": evaluation_mode,
                 # 触发条件快照 (signal/price/market 类型): 用于触发记录展示
                 # 「命中了什么条件」。strategy 类型靠策略选股池 diff, 不写条件。
                 "conditions": list(rule.get("conditions", [])) if rtype != "strategy" else [],
