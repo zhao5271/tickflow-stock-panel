@@ -240,9 +240,12 @@ class WalkForwardService:
                 **base,
                 "best_params": best_params,
                 "is_score": is_score,
+                "optimization_results": opt_res.get("results", []),
                 "oos_objective": oos_objective,
                 "oos_degraded": oos_degraded,
                 "oos_stats": oos_res.stats,
+                "oos_trades": getattr(oos_res, "trades", []),
+                "oos_per_symbol_stats": getattr(oos_res, "per_symbol_stats", []),
             })
 
             if progress_cb is not None:

@@ -199,12 +199,14 @@ class StrategyBacktestRequest(BaseModel):
     exit_fill: Literal["close_t", "open_t+1"] | None = None
     fees_pct: float = 0.0002
     commission_pct: float | None = None
+    minimum_commission_amount: float = 0.0
     stamp_tax_pct: float | None = None
     slippage_bps: float = 5.0
     max_positions: int = 10
     max_exposure_pct: float = 1.0
     initial_capital: float = 1_000_000.0
     position_sizing: Literal["equal", "score_weight"] = "equal"
+    lot_size: int = 100
     mode: Literal["position", "full"] = "position"
     holding_days: int = 5
     asset_type: str = "stock"
@@ -235,12 +237,14 @@ def strategy_run(req: StrategyBacktestRequest, request: Request):
         exit_fill=req.exit_fill,
         fees_pct=req.fees_pct,
         commission_pct=req.commission_pct,
+        minimum_commission_amount=req.minimum_commission_amount,
         stamp_tax_pct=req.stamp_tax_pct,
         slippage_bps=req.slippage_bps,
         max_positions=req.max_positions,
         max_exposure_pct=req.max_exposure_pct,
         initial_capital=req.initial_capital,
         position_sizing=req.position_sizing,
+        lot_size=req.lot_size,
         mode=req.mode,
         holding_days=req.holding_days,
         asset_type=req.asset_type,
@@ -257,7 +261,7 @@ import hashlib
 
 class _BacktestJob:
     """单个回测任务的状态, 存模块级供重连使用。"""
-    __slots__ = ("key", "cancel_event", "progress", "result", "error", "done", "finish_ts")
+    __slots__ = ("key", "cancel_event", "progress", "result", "error", "error_code", "done", "finish_ts")
 
     def __init__(self, key: str):
         self.key = key
@@ -265,6 +269,7 @@ class _BacktestJob:
         self.progress: list[dict] = []   # 进度历史 (新连接可回放)
         self.result = None               # 完成后的结果
         self.error: str | None = None
+        self.error_code: str | None = None
         self.done = False
         self.finish_ts: float = 0.0
 
@@ -298,8 +303,10 @@ def _make_job_key(
     commission_pct: float | None = None, stamp_tax_pct: float | None = None,
     asset_type: str = "stock",
     minute_fill: bool = False,
+    minimum_commission_amount: float = 0.0,
+    lot_size: int = 100,
 ) -> str:
-    raw = f"{strategy_id}|{symbols}|{start}|{end}|{matching}|{entry_fill}|{exit_fill}|{fees_pct}|{slippage_bps}|{max_positions}|{max_exposure_pct}|{initial_capital}|{position_sizing}|{params}|{overrides}|{mode}|{holding_days}|{commission_pct}|{stamp_tax_pct}|{asset_type}|{minute_fill}"
+    raw = f"{strategy_id}|{symbols}|{start}|{end}|{matching}|{entry_fill}|{exit_fill}|{fees_pct}|{slippage_bps}|{max_positions}|{max_exposure_pct}|{initial_capital}|{position_sizing}|{params}|{overrides}|{mode}|{holding_days}|{commission_pct}|{stamp_tax_pct}|{asset_type}|{minute_fill}|{minimum_commission_amount}|{lot_size}"
     return hashlib.md5(raw.encode()).hexdigest()[:12]
 
 
@@ -315,12 +322,14 @@ async def strategy_stream(
     exit_fill: str | None = None,
     fees_pct: float = 0.0002,
     commission_pct: float | None = None,
+    minimum_commission_amount: float = 0.0,
     stamp_tax_pct: float | None = None,
     slippage_bps: float = 5.0,
     max_positions: int = 10,
     max_exposure_pct: float = 1.0,
     initial_capital: float = 1_000_000.0,
     position_sizing: str = "equal",
+    lot_size: int = 100,
     params: str | None = None,
     overrides: str | None = None,
     mode: str = "position",
@@ -369,6 +378,8 @@ async def strategy_stream(
         commission_pct, stamp_tax_pct,
         asset_type=asset_type,
         minute_fill=minute_fill,
+        minimum_commission_amount=minimum_commission_amount,
+        lot_size=lot_size,
     )
 
     _cleanup_stale_jobs()
@@ -419,12 +430,14 @@ async def strategy_stream(
                 exit_fill=exit_fill,
                 fees_pct=fees_pct,
                 commission_pct=commission_pct,
+                minimum_commission_amount=minimum_commission_amount,
                 stamp_tax_pct=stamp_tax_pct,
                 slippage_bps=slippage_bps,
                 max_positions=int(max_positions),
                 max_exposure_pct=float(max_exposure_pct),
                 initial_capital=float(initial_capital),
                 position_sizing=position_sizing,
+                lot_size=int(lot_size),
                 mode=mode,
                 holding_days=int(holding_days),
                 asset_type=asset_type,
@@ -525,6 +538,8 @@ async def strategy_cancel(request: Request):
         commission_pct=_get_opt_float("commission_pct"),
         stamp_tax_pct=_get_opt_float("stamp_tax_pct"),
         asset_type=_get("asset_type", "stock"),
+        minimum_commission_amount=float(_get("minimum_commission_amount", "0")),
+        lot_size=int(_get("lot_size", "100")),
     )
     # 持锁读任务表: 与 _cleanup_stale_jobs 的 pop、stream 的写入互斥
     with _jobs_lock:
@@ -555,9 +570,9 @@ def _json_safe(obj):
 
 # 透传给每组回测的 StrategyBacktestConfig 字段 (作为 backtest_kwargs)。
 _OPT_BT_FIELDS = [
-    "matching", "fees_pct", "commission_pct", "stamp_tax_pct", "slippage_bps",
+    "matching", "fees_pct", "commission_pct", "minimum_commission_amount", "stamp_tax_pct", "slippage_bps",
     "max_positions", "max_exposure_pct", "initial_capital", "position_sizing",
-    "mode", "holding_days", "asset_type",
+    "lot_size", "mode", "holding_days", "asset_type",
 ]
 
 
@@ -569,18 +584,20 @@ def _make_opt_job_key(strategy_id, symbols, start, end, param_grid, objective, d
 def _opt_backtest_kwargs(
     matching, fees_pct, commission_pct, stamp_tax_pct, slippage_bps,
     max_positions, max_exposure_pct, initial_capital, position_sizing, mode, holding_days,
-    asset_type="stock",
+    asset_type="stock", minimum_commission_amount=0.0, lot_size=100,
 ) -> dict:
     return {
         "matching": matching,
         "fees_pct": fees_pct,
         "commission_pct": commission_pct,
+        "minimum_commission_amount": minimum_commission_amount,
         "stamp_tax_pct": stamp_tax_pct,
         "slippage_bps": slippage_bps,
         "max_positions": int(max_positions),
         "max_exposure_pct": float(max_exposure_pct),
         "initial_capital": float(initial_capital),
         "position_sizing": position_sizing,
+        "lot_size": int(lot_size),
         "mode": mode,
         "holding_days": int(holding_days),
         "asset_type": asset_type,
@@ -603,15 +620,18 @@ async def optimize_stream(
     matching: str = "open_t+1",
     fees_pct: float = 0.0002,
     commission_pct: float | None = None,
+    minimum_commission_amount: float = 0.0,
     stamp_tax_pct: float | None = None,
     slippage_bps: float = 5.0,
     max_positions: int = 10,
     max_exposure_pct: float = 1.0,
     initial_capital: float = 1_000_000.0,
     position_sizing: str = "equal",
+    lot_size: int = 100,
     mode: str = "position",
     holding_days: int = 5,
     asset_type: str = "stock",
+    experiment_plan: str | None = None,
 ):
     """SSE 流式参数优化: 并行跑各参数组回测, 按 objective 排序。
 
@@ -643,10 +663,11 @@ async def optimize_stream(
     bt_kwargs = _opt_backtest_kwargs(
         matching, fees_pct, commission_pct, stamp_tax_pct, slippage_bps,
         max_positions, max_exposure_pct, initial_capital, position_sizing, mode, holding_days,
-        asset_type,
+        asset_type, minimum_commission_amount, lot_size,
     )
     bt_sig = "|".join(f"{k}={bt_kwargs[k]}" for k in _OPT_BT_FIELDS)
-    job_key = _make_opt_job_key(strategy_id, symbols, start, end, param_grid, objective, direction, bt_sig, params, overrides)
+    key_overrides = f"{overrides}|experiment_plan={hashlib.sha256((experiment_plan or '').encode()).hexdigest()}"
+    job_key = _make_opt_job_key(strategy_id, symbols, start, end, param_grid, objective, direction, bt_sig, params, key_overrides)
 
     _cleanup_stale_jobs()
     with _jobs_lock:
@@ -710,10 +731,25 @@ async def optimize_stream(
                 def _run_opt():
                     try:
                         opt = StrategyOptimizer(svc, strategy_engine)
-                        job.result = opt.optimize(ocfg, lambda d: job.progress.append(d), job.cancel_event)
+                        optimization = opt.optimize(
+                            ocfg, lambda d: job.progress.append(d), job.cancel_event
+                        )
+                        if experiment_plan:
+                            from app.research.service import ResearchService
+
+                            raw_plan = json.loads(experiment_plan)
+                            research = ResearchService(
+                                engine,
+                                strategy_engine,
+                                request.app.state.repo.store.data_dir,
+                            )
+                            job.result = research.record_optimization(raw_plan, optimization)
+                        else:
+                            job.result = optimization
                         job.done = True
                         job.finish_ts = time.time()
                     except Exception as e:
+                        job.error_code = getattr(e, "code", None)
                         job.error = str(e)
                         job.done = True
                         job.finish_ts = time.time()
@@ -726,7 +762,10 @@ async def optimize_stream(
             while True:
                 if job.done:
                     if job.error:
-                        yield f"event: error\ndata: {json.dumps({'message': job.error}, ensure_ascii=False)}\n\n"
+                        payload = {"message": job.error}
+                        if job.error_code:
+                            payload["code"] = job.error_code
+                        yield f"event: error\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
                     elif job.cancel_event.is_set():
                         # 取消时优化器把每组记为 cancelled 并正常返回, 需在此分流为取消提示而非"完成"。
                         yield f"event: error\ndata: {json.dumps({'message': '优化已取消'}, ensure_ascii=False)}\n\n"
@@ -792,15 +831,18 @@ async def walkforward_stream(
     matching: str = "open_t+1",
     fees_pct: float = 0.0002,
     commission_pct: float | None = None,
+    minimum_commission_amount: float = 0.0,
     stamp_tax_pct: float | None = None,
     slippage_bps: float = 5.0,
     max_positions: int = 10,
     max_exposure_pct: float = 1.0,
     initial_capital: float = 1_000_000.0,
     position_sizing: str = "equal",
+    lot_size: int = 100,
     mode: str = "position",
     holding_days: int = 5,
     asset_type: str = "stock",
+    experiment_plan: str | None = None,
 ):
     """SSE 流式 walk-forward: 每折训练区间网格优化 -> 测试区间 OOS 回测。
 
@@ -826,11 +868,12 @@ async def walkforward_stream(
     bt_kwargs = _opt_backtest_kwargs(
         matching, fees_pct, commission_pct, stamp_tax_pct, slippage_bps,
         max_positions, max_exposure_pct, initial_capital, position_sizing, mode, holding_days,
-        asset_type,
+        asset_type, minimum_commission_amount, lot_size,
     )
     bt_sig = "|".join(f"{k}={bt_kwargs[k]}" for k in _OPT_BT_FIELDS)
     windows = f"{train_days}/{test_days}/{step_days}"
-    job_key = _make_wf_job_key(strategy_id, symbols, start, end, param_grid, objective, direction, windows, bt_sig, params, overrides)
+    key_overrides = f"{overrides}|experiment_plan={hashlib.sha256((experiment_plan or '').encode()).hexdigest()}"
+    job_key = _make_wf_job_key(strategy_id, symbols, start, end, param_grid, objective, direction, windows, bt_sig, params, key_overrides)
 
     # guard 作用于单折窗口 (每折训练/测试各是一次回测), 而非总区间 —— WF 总区间可长达数年,
     # 按总区间拦会误杀; 真正的 OOM 风险在单折窗口过大。
@@ -899,11 +942,31 @@ async def walkforward_stream(
 
                 def _run_wf():
                     try:
-                        wf = WalkForwardService(optimizer, svc, strategy_engine)
-                        job.result = wf.run(wf_cfg, lambda d: job.progress.append(d), job.cancel_event)
+                        if experiment_plan:
+                            from app.research.service import ResearchService
+
+                            raw_plan = json.loads(experiment_plan)
+                            research = ResearchService(
+                                engine,
+                                strategy_engine,
+                                request.app.state.repo.store.data_dir,
+                            )
+                            job.result = research.run_walkforward(
+                                raw_plan,
+                                progress_cb=lambda d: job.progress.append(d),
+                                cancel_event=job.cancel_event,
+                            )
+                        else:
+                            wf = WalkForwardService(optimizer, svc, strategy_engine)
+                            job.result = wf.run(
+                                wf_cfg,
+                                lambda d: job.progress.append(d),
+                                job.cancel_event,
+                            )
                         job.done = True
                         job.finish_ts = time.time()
                     except Exception as e:
+                        job.error_code = getattr(e, "code", None)
                         job.error = str(e)
                         job.done = True
                         job.finish_ts = time.time()
@@ -916,7 +979,10 @@ async def walkforward_stream(
             while True:
                 if job.done:
                     if job.error:
-                        yield f"event: error\ndata: {json.dumps({'message': job.error}, ensure_ascii=False)}\n\n"
+                        payload = {"message": job.error}
+                        if job.error_code:
+                            payload["code"] = job.error_code
+                        yield f"event: error\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
                     elif job.cancel_event.is_set():
                         yield f"event: error\ndata: {json.dumps({'message': 'walk-forward 已取消'}, ensure_ascii=False)}\n\n"
                     elif job.result is not None:

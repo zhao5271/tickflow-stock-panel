@@ -211,11 +211,32 @@ def _update_cache_strategy(data_dir, as_of: str, strategy_id: str, safe_data: di
 
 
 @router.get("/strategies")
-def strategies(request: Request, asset_type: str = Query("stock")):
+def strategies(
+    request: Request,
+    asset_type: str = Query("stock", pattern="^(stock|etf)$"),
+    status: str | None = Query(None, pattern="^(experimental|validated)$"),
+):
     """策略清单（内置 + 自定义 + AI）。按 asset_type 过滤：ETF 仅返回技术类内置策略。"""
     data_dir = request.app.state.repo.store.data_dir
     presets = []
     seen_ids: set[str] = set()
+    engine = getattr(request.app.state, "strategy_engine", None)
+    from app.api.backtest import _get_engine as _get_backtest_engine
+    from app.research.service import ResearchService, strategy_identity
+
+    research = ResearchService(_get_backtest_engine(request), engine, data_dir) if engine else None
+
+    def _summary(strategy_id: str) -> dict:
+        if engine is None or not engine.has(strategy_id):
+            return {
+                "validation_status": "experimental",
+                "stale": False,
+                "strategy_fingerprint": None,
+                "reasons": ["策略定义未加载"],
+            }
+        identity = strategy_identity(engine.get(strategy_id))
+        validation = research.latest_validation(strategy_id, asset_type)
+        return {**identity, **validation}
 
     # 内置策略
     for k, v in PRESET_STRATEGIES.items():
@@ -224,22 +245,45 @@ def strategies(request: Request, asset_type: str = Query("stock")):
         overrides = strategy_config.load_override(data_dir, k)
         name = (overrides.get("name") or v["name"]) if overrides else v["name"]
         desc = (overrides.get("description") or v["description"]) if overrides else v["description"]
-        presets.append({"id": k, "name": name, "description": desc, "source": "builtin"})
+        summary = _summary(k)
         seen_ids.add(k)
+        if status is not None and summary["validation_status"] != status:
+            continue
+        strategy_def = engine.get(k) if engine and engine.has(k) else None
+        presets.append({
+            "id": k,
+            "name": name,
+            "description": desc,
+            "source": "builtin",
+            "asset_types": v.get("asset_types", ["stock"]),
+            "primary_signals": list(strategy_def.entry_signals) if strategy_def else [],
+            **summary,
+        })
 
-    # 自定义/AI 策略（不在 PRESET_STRATEGIES 中的）; 未标注资产类型, 保守仅 stock 返回
-    engine = getattr(request.app.state, "strategy_engine", None)
-    if engine and asset_type == "stock":
+    # StrategyEngine 中未列入 PRESET_STRATEGIES 的策略；未标注资产类型时保守仅支持 stock。
+    if engine:
         for meta in engine.list_strategies():
             sid = meta["id"]
-            if sid not in seen_ids:
+            if sid not in seen_ids and asset_type in meta.get("asset_types", ["stock"]):
                 overrides = strategy_config.load_override(data_dir, sid)
                 name = (overrides.get("name") or meta["name"]) if overrides else meta["name"]
                 desc = (overrides.get("description") or meta.get("description", "")) if overrides else meta.get("description", "")
-                presets.append({"id": sid, "name": name, "description": desc, "source": meta.get("source", "custom")})
+                summary = _summary(sid)
+                if status is not None and summary["validation_status"] != status:
+                    continue
+                strategy_def = engine.get(sid)
+                presets.append({
+                    "id": sid,
+                    "name": name,
+                    "description": desc,
+                    "source": meta.get("source", "custom"),
+                    "asset_types": meta.get("asset_types", ["stock"]),
+                    "primary_signals": list(strategy_def.entry_signals),
+                    **summary,
+                })
                 seen_ids.add(sid)
         # 暴露加载失败的策略,让前端可见(避免"策略静默消失"误判为正常)
-        load_errors = engine.load_errors() if engine else []
+        load_errors = engine.load_errors()
     else:
         load_errors = []
 

@@ -13,7 +13,7 @@ from datetime import date
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
@@ -57,6 +57,8 @@ def _safe(result_dict: dict) -> dict:
 
 def _strategy_detail(s: StrategyDef, overrides: dict | None = None) -> dict:
     """策略详情（含用户覆盖）"""
+    from app.services.screener import PRESET_STRATEGIES
+
     bf = {**s.basic_filter}
     scoring = dict(s.meta.get("scoring", {}))
     params_defaults = {p["id"]: p["default"] for p in s.meta.get("params", [])}
@@ -81,6 +83,12 @@ def _strategy_detail(s: StrategyDef, overrides: dict | None = None) -> dict:
         "tags": s.meta.get("tags", []),
         "source": s.source,
         "version": s.meta.get("version", "1.0.0"),
+        "asset_types": s.meta.get(
+            "asset_types",
+            (PRESET_STRATEGIES.get(s.meta["id"]) or {}).get("asset_types", ["stock"]),
+        ),
+        "signal_semantics": s.meta.get("signal_semantics", {}),
+        "data_requirements": s.meta.get("data_requirements", {}),
         "basic_filter": bf,
         "params": s.meta.get("params", []),
         "params_defaults": params_defaults,
@@ -151,6 +159,11 @@ class MonitorStartRequest(BaseModel):
     strategy_id: str
 
 
+class PromoteRequest(BaseModel):
+    asset_type: Literal["stock", "etf"]
+    run_id: str
+
+
 # ── 列表 / 详情 ─────────────────────────────────────────────────────
 
 
@@ -175,9 +188,63 @@ def get_strategy(strategy_id: str, request: Request):
     try:
         s = engine.get(strategy_id)
     except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "STRATEGY_NOT_FOUND", "message": f"策略不存在: {strategy_id}"},
+        ) from e
     overrides = strategy_config.load_override(_data_dir(request), strategy_id)
-    return _strategy_detail(s, overrides or None)
+    detail = _strategy_detail(s, overrides or None)
+    from app.api.backtest import _get_engine as _get_backtest_engine
+    from app.research.service import ResearchService, strategy_identity
+
+    research = ResearchService(_get_backtest_engine(request), engine, _data_dir(request))
+    detail["fingerprints"] = strategy_identity(s)
+    detail["validations"] = {
+        asset_type: research.latest_validation(strategy_id, asset_type)
+        for asset_type in detail["asset_types"]
+    }
+    return detail
+
+
+@router.get("/{strategy_id}/validation")
+def get_strategy_validation(
+    strategy_id: str,
+    request: Request,
+    asset_type: Literal["stock", "etf"] = Query(...),
+):
+    engine = _get_engine(request)
+    try:
+        engine.get(strategy_id)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "STRATEGY_NOT_FOUND", "message": f"策略不存在: {strategy_id}"},
+        ) from exc
+    from app.api.backtest import _get_engine as _get_backtest_engine
+    from app.research.service import ResearchService
+
+    research = ResearchService(_get_backtest_engine(request), engine, _data_dir(request))
+    return research.latest_validation(strategy_id, asset_type)
+
+
+@router.post("/{strategy_id}/promote")
+def promote_strategy(strategy_id: str, req: PromoteRequest, request: Request):
+    from app.api.backtest import _get_engine as _get_backtest_engine
+    from app.research.service import ResearchError, ResearchService
+
+    research = ResearchService(
+        _get_backtest_engine(request),
+        _get_engine(request),
+        _data_dir(request),
+    )
+    try:
+        return research.promote(strategy_id, req.asset_type, req.run_id)
+    except ResearchError as exc:
+        status_code = 404 if exc.code in {"STRATEGY_NOT_FOUND", "RESEARCH_RUN_NOT_FOUND"} else 409
+        raise HTTPException(
+            status_code=status_code,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
 
 
 # ── 执行选股 ─────────────────────────────────────────────────────────

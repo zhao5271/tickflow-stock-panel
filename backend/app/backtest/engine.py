@@ -40,6 +40,7 @@ class MatcherConfig:
     # 未设 commission_pct 时回退到 fees_pct 作为双边佣金 (向后兼容, 无印花税)。
     fees_pct: float = 0.0002
     commission_pct: float | None = None
+    minimum_commission_amount: float = 0.0
     stamp_tax_pct: float | None = None
     slippage_bps: float = 5.0
     stop_loss_pct: float | None = None
@@ -54,6 +55,7 @@ class MatcherConfig:
     score_max: float | None = None
     initial_capital: float = 1_000_000.0
     position_sizing: Literal["equal", "score_weight"] = "equal"
+    lot_size: int = 100
     # 分钟K精确成交: 开启后, 信号触发日的成交价用当日分钟K优化
     # (有参考线→穿越价, 无参考线→VWAP)。数据缺失时降级为日K口径。
     minute_fill: bool = False
@@ -64,6 +66,10 @@ class MatcherConfig:
             self.entry_fill = self.matching
         if self.exit_fill is None:
             self.exit_fill = self.matching
+        if self.minimum_commission_amount < 0:
+            raise ValueError("minimum_commission_amount 必须为非负数")
+        if isinstance(self.lot_size, bool) or not isinstance(self.lot_size, int) or self.lot_size <= 0:
+            raise ValueError("lot_size 必须为正整数")
 
     def _commission_pct(self) -> float:
         # commission_pct 显式给出时优先, 否则回退 fees_pct (向后兼容双边佣金)。
@@ -77,6 +83,22 @@ class MatcherConfig:
         # 卖出腿: 佣金 + 印花税 + 滑点。印花税未设时为 0 (向后兼容)。
         stamp = self.stamp_tax_pct if self.stamp_tax_pct is not None else 0.0
         return self._commission_pct() + stamp + self.slippage_bps / 10000.0
+
+    def leg_costs(self, trade_value: float, side: Literal["buy", "sell"]) -> dict[str, float]:
+        """按成交金额拆分单腿成本；最低佣金分别作用于买入和卖出。"""
+        value = max(float(trade_value), 0.0)
+        proportional_commission = value * self._commission_pct()
+        commission = max(proportional_commission, float(self.minimum_commission_amount))
+        minimum_increment = max(commission - proportional_commission, 0.0)
+        stamp_tax = value * (self.stamp_tax_pct or 0.0) if side == "sell" else 0.0
+        slippage = value * self.slippage_bps / 10000.0
+        return {
+            "commission": commission,
+            "minimum_commission_increment": minimum_increment,
+            "stamp_tax": stamp_tax,
+            "slippage": slippage,
+            "total": commission + stamp_tax + slippage,
+        }
 
 
 @dataclass
@@ -105,6 +127,14 @@ class TradeRecord:
     # 仅当该腿由信号触发时填充, 止损/止盈/到期等非信号退出时 exit_signal_id 为 None。
     entry_signal_id: str | None = None
     exit_signal_id: str | None = None
+    buy_commission: float = 0.0
+    sell_commission: float = 0.0
+    buy_minimum_commission_increment: float = 0.0
+    sell_minimum_commission_increment: float = 0.0
+    stamp_tax: float = 0.0
+    buy_slippage: float = 0.0
+    sell_slippage: float = 0.0
+    total_cost: float = 0.0
 
 
 @dataclass
@@ -467,9 +497,15 @@ class BacktestEngine:
 
                     if exit_triggered:
                         exit_price = float(sym_exit_prices[i])
-                        pnl_pct = (exit_price - entry_price) / entry_price if entry_price > 0 else 0.0
-                        fee_cost = config.buy_cost_pct() + config.sell_cost_pct()
-                        pnl_pct -= fee_cost
+                        shares = float(config.lot_size)
+                        entry_gross = shares * entry_price
+                        exit_gross = shares * exit_price
+                        buy_costs = config.leg_costs(entry_gross, "buy")
+                        sell_costs = config.leg_costs(exit_gross, "sell")
+                        entry_value = entry_gross + buy_costs["total"]
+                        exit_value = exit_gross - sell_costs["total"]
+                        pnl_amount = exit_value - entry_value
+                        pnl_pct = pnl_amount / entry_value if entry_value > 0 else 0.0
 
                         e_date = sym_dates[entry_idx]
                         x_date = sym_dates[i]
@@ -482,6 +518,19 @@ class BacktestEngine:
                             pnl_pct=round(pnl_pct, 6),
                             duration=int(hold_days),
                             exit_reason=exit_reason,
+                            shares=shares,
+                            lots=1.0,
+                            entry_value=round(entry_value, 2),
+                            exit_value=round(exit_value, 2),
+                            pnl_amount=round(pnl_amount, 2),
+                            buy_commission=round(buy_costs["commission"], 2),
+                            sell_commission=round(sell_costs["commission"], 2),
+                            buy_minimum_commission_increment=round(buy_costs["minimum_commission_increment"], 2),
+                            sell_minimum_commission_increment=round(sell_costs["minimum_commission_increment"], 2),
+                            stamp_tax=round(sell_costs["stamp_tax"], 2),
+                            buy_slippage=round(buy_costs["slippage"], 2),
+                            sell_slippage=round(sell_costs["slippage"], 2),
+                            total_cost=round(buy_costs["total"] + sell_costs["total"], 2),
                         ))
                         holding = False
 
@@ -495,6 +544,7 @@ class BacktestEngine:
         d_min = date_min.item() if hasattr(date_min, "item") else date_min
         d_max = date_max.item() if hasattr(date_max, "item") else date_max
         stats = self._calc_stats(trades, config.initial_capital, d_min, d_max)
+        stats["costs"] = self._aggregate_trade_costs(trades)
         per_symbol = self._calc_per_symbol(trades)
 
         return SimResult(
@@ -631,8 +681,6 @@ class BacktestEngine:
             row_pos_in_symbol[i] = len(rows)
             rows.append(i)
 
-        buy_cost_pct = config.buy_cost_pct()
-        sell_cost_pct = config.sell_cost_pct()
         score_min = getattr(config, "score_min", None)
         score_max = getattr(config, "score_max", None)
         trades: list[TradeRecord] = []
@@ -767,9 +815,13 @@ class BacktestEngine:
                 exit_price = float(exit_price_override)
             else:
                 exit_price = _refill_price(idx, "sell", float(exit_prices[idx]))
-            shares = 100.0
-            entry_value = shares * float(pos["entry_price"]) * (1 + buy_cost_pct)
-            exit_value = shares * exit_price * (1 - sell_cost_pct)
+            shares = float(config.lot_size)
+            entry_gross = shares * float(pos["entry_price"])
+            exit_gross = shares * exit_price
+            buy_costs = config.leg_costs(entry_gross, "buy")
+            sell_costs = config.leg_costs(exit_gross, "sell")
+            entry_value = entry_gross + buy_costs["total"]
+            exit_value = exit_gross - sell_costs["total"]
             pnl_amount = exit_value - entry_value
             pnl_pct = pnl_amount / entry_value if entry_value > 0 else 0.0
             trades.append(TradeRecord(
@@ -794,6 +846,14 @@ class BacktestEngine:
                 blocked_exit_days=int(pos.get("blocked_exit_days", 0)),
                 entry_signal_id=pos.get("entry_signal_id"),
                 exit_signal_id=_resolve_signal_id(panel, idx, exit_signal_ids) if reason == "signal" else None,
+                buy_commission=round(buy_costs["commission"], 2),
+                sell_commission=round(sell_costs["commission"], 2),
+                buy_minimum_commission_increment=round(buy_costs["minimum_commission_increment"], 2),
+                sell_minimum_commission_increment=round(sell_costs["minimum_commission_increment"], 2),
+                stamp_tax=round(sell_costs["stamp_tax"], 2),
+                buy_slippage=round(buy_costs["slippage"], 2),
+                sell_slippage=round(sell_costs["slippage"], 2),
+                total_cost=round(buy_costs["total"] + sell_costs["total"], 2),
             ))
             return True
 
@@ -892,7 +952,9 @@ class BacktestEngine:
                 elif not pos.get("pending_exit_reason"):
                     _try_close(pos, last_idx, "end", self._date_str(panel_dates[last_idx]))
 
-        return self._calc_independent_candidate_result(trades, n_candidates, execution_stats)
+        result = self._calc_independent_candidate_result(trades, n_candidates, execution_stats)
+        result.stats["costs"] = self._aggregate_trade_costs(trades)
+        return result
 
     # ── 分钟K精确成交 ──────────────────────────────────
 
@@ -1098,8 +1160,6 @@ class BacktestEngine:
         if not all_dates:
             return self._empty_result()
 
-        buy_cost_pct = config.buy_cost_pct()
-        sell_cost_pct = config.sell_cost_pct()
         cash = float(config.initial_capital)
         peak = cash
         max_positions = max(int(config.max_positions), 0)
@@ -1259,7 +1319,9 @@ class BacktestEngine:
                 exit_price = float(exit_price_override)
             else:
                 exit_price = _refill_price(idx, "sell", float(exit_prices[idx]))
-            exit_value = pos["shares"] * exit_price * (1 - sell_cost_pct)
+            exit_gross = pos["shares"] * exit_price
+            sell_costs = config.leg_costs(exit_gross, "sell")
+            exit_value = exit_gross - sell_costs["total"]
             cash += exit_value
             pnl_amount = exit_value - pos["entry_value"]
             pnl_pct = (exit_value - pos["entry_value"]) / pos["entry_value"] if pos["entry_value"] > 0 else 0.0
@@ -1286,6 +1348,14 @@ class BacktestEngine:
                 blocked_exit_days=int(pos.get("blocked_exit_days", 0)),
                 entry_signal_id=pos.get("entry_signal_id"),
                 exit_signal_id=_resolve_signal_id(panel, idx, exit_signal_ids) if reason == "signal" else None,
+                buy_commission=round(float(pos["buy_costs"]["commission"]), 2),
+                sell_commission=round(sell_costs["commission"], 2),
+                buy_minimum_commission_increment=round(float(pos["buy_costs"]["minimum_commission_increment"]), 2),
+                sell_minimum_commission_increment=round(sell_costs["minimum_commission_increment"], 2),
+                stamp_tax=round(sell_costs["stamp_tax"], 2),
+                buy_slippage=round(float(pos["buy_costs"]["slippage"]), 2),
+                sell_slippage=round(sell_costs["slippage"], 2),
+                total_cost=round(float(pos["buy_costs"]["total"]) + sell_costs["total"], 2),
             ))
 
         def _try_sell(
@@ -1462,8 +1532,16 @@ class BacktestEngine:
                     _count("buy_exposure")
                     continue
                 entry_price = _refill_price(idx, "buy", float(entry_prices[idx]))
-                shares = np.floor(allocation / (entry_price * (1 + buy_cost_pct)) / 100) * 100
-                entry_value = shares * entry_price * (1 + buy_cost_pct)
+                lot_size = int(config.lot_size)
+                shares = np.floor(allocation / (entry_price * (1 + config.buy_cost_pct())) / lot_size) * lot_size
+                entry_gross = shares * entry_price
+                buy_costs = config.leg_costs(entry_gross, "buy")
+                entry_value = entry_gross + buy_costs["total"]
+                if entry_value > allocation + 1e-6 and shares >= lot_size:
+                    shares -= lot_size
+                    entry_gross = shares * entry_price
+                    buy_costs = config.leg_costs(entry_gross, "buy")
+                    entry_value = entry_gross + buy_costs["total"]
                 if shares <= 0:
                     _count("buy_lot_size")
                     continue
@@ -1483,7 +1561,8 @@ class BacktestEngine:
                     "entry_price": entry_price,
                     "entry_value": entry_value,
                     "shares": shares,
-                    "lots": shares / 100,
+                    "lots": shares / lot_size,
+                    "buy_costs": buy_costs,
                     "position_pct": entry_value / account_equity_before_buy if account_equity_before_buy > 0 else 0.0,
                     "entry_score": _score,
                     "max_high": entry_price,
@@ -1552,6 +1631,7 @@ class BacktestEngine:
 
         stats = self._calc_portfolio_stats(equity_curve, trades, config.initial_capital)
         stats["execution"] = execution_stats
+        stats["costs"] = self._aggregate_trade_costs(trades)
         stats["pending_exit_positions"] = sum(1 for p in positions.values() if p.get("pending_exit_reason"))
         per_symbol = self._calc_per_symbol(trades)
         return SimResult(
@@ -1665,6 +1745,22 @@ class BacktestEngine:
             "worst": round(float(np.min(pnls)), 4),
             "median_pnl": round(float(np.median(pnls)), 4),
             "avg_holding_days": round(float(np.mean(durations)), 1) if len(durations) else 0.0,
+        }
+
+    @staticmethod
+    def _aggregate_trade_costs(trades: list[TradeRecord]) -> dict[str, float]:
+        return {
+            "commission": round(sum(t.buy_commission + t.sell_commission for t in trades), 2),
+            "minimum_commission_increment": round(
+                sum(
+                    t.buy_minimum_commission_increment + t.sell_minimum_commission_increment
+                    for t in trades
+                ),
+                2,
+            ),
+            "stamp_tax": round(sum(t.stamp_tax for t in trades), 2),
+            "slippage": round(sum(t.buy_slippage + t.sell_slippage for t in trades), 2),
+            "total": round(sum(t.total_cost for t in trades), 2),
         }
 
     @staticmethod

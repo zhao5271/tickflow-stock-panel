@@ -36,12 +36,14 @@ class StrategyBacktestConfig:
     exit_fill: Literal["close_t", "open_t+1"] | None = None
     fees_pct: float = 0.0002
     commission_pct: float | None = None
+    minimum_commission_amount: float = 0.0
     stamp_tax_pct: float | None = None
     slippage_bps: float = 5.0
     max_positions: int = 10
     max_exposure_pct: float = 1.0
     initial_capital: float = 1_000_000.0
     position_sizing: Literal["equal", "score_weight"] = "equal"
+    lot_size: int = 100
     mode: Literal["position", "full"] = "position"
     asset_type: str = "stock"
     holding_days: int = 5
@@ -204,6 +206,7 @@ class StrategyBacktestService:
             exit_fill=config.exit_fill,
             fees_pct=config.fees_pct,
             commission_pct=config.commission_pct,
+            minimum_commission_amount=config.minimum_commission_amount,
             stamp_tax_pct=config.stamp_tax_pct,
             slippage_bps=config.slippage_bps,
             stop_loss_pct=stop_loss,
@@ -218,6 +221,7 @@ class StrategyBacktestService:
             score_max=score_max,
             initial_capital=config.initial_capital,
             position_sizing=config.position_sizing,
+            lot_size=config.lot_size,
             minute_fill=config.minute_fill,
         )
         # 撮合 — full 为全候选独立执行；position 为账户级仓位模拟。
@@ -256,7 +260,18 @@ class StrategyBacktestService:
         result.stats["timing_ms"] = timing_ms
         result.stats["panel_rows"] = int(sim_panel.height)
 
-        benchmark_curve = self._build_benchmark_curve(config.start, config.end)
+        benchmark_curve = self._build_benchmark_curve(
+            config.start,
+            config.end,
+            symbols=config.symbols,
+            asset_type=config.asset_type,
+        )
+        benchmark_return = self._curve_return(benchmark_curve)
+        result.stats["benchmark_return"] = round(benchmark_return, 4)
+        result.stats["excess_return_after_cost"] = round(
+            float(result.stats.get("total_return", 0.0) or 0.0) - benchmark_return,
+            4,
+        )
 
         # 构建策略信息
         strategy_info = {
@@ -514,7 +529,41 @@ class StrategyBacktestService:
             combined = combined | m
         return combined
 
-    def _build_benchmark_curve(self, start: date, end: date) -> list[dict]:
+    def _build_benchmark_curve(
+        self,
+        start: date,
+        end: date,
+        symbols: list[str] | None = None,
+        asset_type: str = "stock",
+    ) -> list[dict]:
+        if symbols:
+            panel = self.engine.load_panel(
+                symbols,
+                start,
+                end,
+                columns=["symbol", "date", "close"],
+                asset_type=asset_type,
+            )
+            if not panel.is_empty():
+                normalized = (
+                    panel.filter(pl.col("close").is_not_null() & (pl.col("close") > 0))
+                    .sort(["symbol", "date"])
+                    .with_columns(
+                        (pl.col("close") / pl.col("close").first().over("symbol")).alias("value")
+                    )
+                    .group_by("date")
+                    .agg(pl.col("value").mean())
+                    .sort("date")
+                )
+                return [
+                    {
+                        "date": str(row["date"])[:10],
+                        "value": round(float(row["value"]), 6),
+                        "name": "冻结资产池等权买入持有" if len(symbols) > 1 else "同标的买入持有",
+                        "symbol": "equal_weight" if len(symbols) > 1 else symbols[0],
+                    }
+                    for row in normalized.iter_rows(named=True)
+                ]
         try:
             df = self.engine.repo.get_index_daily(BENCHMARK_SYMBOL, start, end, columns=["date", "close"])
         except Exception as e:
@@ -539,6 +588,14 @@ class StrategyBacktestService:
             for row in df.iter_rows(named=True)
             if row["close"] is not None
         ]
+
+    @staticmethod
+    def _curve_return(curve: list[dict]) -> float:
+        if len(curve) < 2:
+            return 0.0
+        first = float(curve[0].get("value", 0.0) or 0.0)
+        last = float(curve[-1].get("value", 0.0) or 0.0)
+        return last / first - 1.0 if first > 0 else 0.0
 
     # ── 工具 ──
 
@@ -648,6 +705,14 @@ class StrategyBacktestService:
             "blocked_exit_days": getattr(t, "blocked_exit_days", 0),
             "entry_signal_id": getattr(t, "entry_signal_id", None),
             "exit_signal_id": getattr(t, "exit_signal_id", None),
+            "buy_commission": getattr(t, "buy_commission", 0.0),
+            "sell_commission": getattr(t, "sell_commission", 0.0),
+            "buy_minimum_commission_increment": getattr(t, "buy_minimum_commission_increment", 0.0),
+            "sell_minimum_commission_increment": getattr(t, "sell_minimum_commission_increment", 0.0),
+            "stamp_tax": getattr(t, "stamp_tax", 0.0),
+            "buy_slippage": getattr(t, "buy_slippage", 0.0),
+            "sell_slippage": getattr(t, "sell_slippage", 0.0),
+            "total_cost": getattr(t, "total_cost", 0.0),
         }
 
     @staticmethod
@@ -670,14 +735,17 @@ class StrategyBacktestService:
             "exit_fill": c.exit_fill,
             "fees_pct": c.fees_pct,
             "commission_pct": c.commission_pct,
+            "minimum_commission_amount": c.minimum_commission_amount,
             "stamp_tax_pct": c.stamp_tax_pct,
             "slippage_bps": c.slippage_bps,
             "max_positions": c.max_positions,
             "max_exposure_pct": c.max_exposure_pct,
             "initial_capital": c.initial_capital,
             "position_sizing": c.position_sizing,
+            "lot_size": c.lot_size,
             "mode": c.mode,
             "holding_days": c.holding_days,
+            "asset_type": c.asset_type,
         }
 
     @staticmethod

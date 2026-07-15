@@ -155,6 +155,57 @@ def test_independent_candidate_pnl_pct_includes_decomposed_costs():
     assert abs(result.trades[0].pnl_pct - (-(0.0003 + 0.0013))) < 1e-9
 
 
+def test_minimum_commission_applies_to_each_leg_and_is_disclosed():
+    trade = _round_trip_trade(
+        dict(
+            commission_pct=0.00001,
+            minimum_commission_amount=5,
+            stamp_tax_pct=0.0,
+            slippage_bps=0,
+        )
+    )
+
+    assert trade.buy_commission == 5
+    assert trade.sell_commission == 5
+    assert trade.buy_minimum_commission_increment > 0
+    assert trade.sell_minimum_commission_increment > 0
+    assert trade.total_cost == 10
+
+
+def test_personal_capital_uses_configured_lot_size_and_reports_cost_totals():
+    panel = _panel(["A"], days=3, price=30)
+    result = BacktestEngine(repo=None).simulate_portfolio(
+        panel,
+        _mask(panel, {("A", 0)}),
+        _mask(panel, set()),
+        MatcherConfig(
+            matching="open_t+1",
+            commission_pct=0.0003,
+            minimum_commission_amount=5,
+            slippage_bps=0,
+            max_positions=2,
+            max_hold_days=1,
+            initial_capital=8_000,
+            lot_size=100,
+        ),
+    )
+
+    assert len(result.trades) == 1
+    assert result.trades[0].shares == 100
+    assert result.trades[0].lots == 1
+    assert result.stats["costs"]["commission"] == 10
+    assert result.stats["costs"]["minimum_commission_increment"] > 0
+
+
+def test_invalid_personal_execution_values_fail_closed():
+    import pytest
+
+    with pytest.raises(ValueError, match="minimum_commission_amount"):
+        MatcherConfig(minimum_commission_amount=-1)
+    with pytest.raises(ValueError, match="lot_size"):
+        MatcherConfig(lot_size=0)
+
+
 # ---------------------------------------------------------------
 # 3. SSE 任务缓存键: 成本参数必须参与, 否则不同成本命中同一缓存 / cancel 失配
 # ---------------------------------------------------------------

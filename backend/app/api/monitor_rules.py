@@ -43,6 +43,7 @@ class RuleModel(BaseModel):
     symbols: list[str] = []
     sector: str | None = None
     strategy_id: str | None = None
+    strategy_fingerprint: str | None = None
     direction: str = "entry"  # entry | exit | both
     conditions: list[ConditionModel] = []
     logic: str = "and"        # and | or
@@ -55,6 +56,30 @@ class RuleModel(BaseModel):
     # ladder 专属 (连板梯队封单监控)
     metric: str = "sealed_vol"   # sealed_vol=封单量(手) | sealed_amount=封单额(元)
     threshold: float = 0         # 封单 <= 此值时报警 (原始单位: 量=手, 额=元)
+
+
+def _validate_research_gate(request: Request, rule: dict) -> None:
+    if rule.get("type") != "strategy":
+        return
+    from app.api.backtest import _get_engine as _get_backtest_engine
+    from app.research.service import ResearchError, ResearchService
+
+    research = ResearchService(
+        _get_backtest_engine(request),
+        request.app.state.strategy_engine,
+        _data_dir(request),
+    )
+    try:
+        research.assert_monitor_allowed(rule)
+    except ResearchError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": exc.code,
+                "rule_id": rule.get("id"),
+                "message": exc.message,
+            },
+        ) from exc
 
 
 # ── 字段选项 ─────────────────────────────────────────────
@@ -151,6 +176,7 @@ def save_rule(req: RuleModel, request: Request):
         monitor_rules.validate(rule)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    _validate_research_gate(request, rule)
     monitor_rules.save_one(_data_dir(request), rule)
     _sync_engine(request)
     return {"ok": True, "rule": rule}
