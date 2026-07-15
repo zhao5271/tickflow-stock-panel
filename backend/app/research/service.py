@@ -187,6 +187,19 @@ class ResearchService:
             plan = ExperimentPlan.model_validate(raw_plan)
         except Exception as exc:
             raise ResearchError("EXPERIMENT_INVALID", str(exc)) from exc
+        if optimization.get("best_params") is None:
+            errors = list(
+                dict.fromkeys(
+                    str(row["error"])
+                    for row in optimization.get("results", [])
+                    if row.get("error")
+                )
+            )
+            summary = f": {'; '.join(errors[:3])}" if errors else ""
+            raise ResearchError(
+                "INSUFFICIENT_DATA",
+                f"所有参数组合均缺少可比较的有效结果{summary}",
+            )
         strategy = self._strategy(plan.strategy_id)
         self._ensure_asset_support(plan, strategy)
         run_id = uuid.uuid4().hex[:12]

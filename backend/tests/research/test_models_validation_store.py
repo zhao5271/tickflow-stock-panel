@@ -187,6 +187,26 @@ def test_strategy_monitor_fails_closed_without_promoted_validation(tmp_path):
     assert caught.value.code == "PROMOTION_NOT_ALLOWED"
 
 
+def test_record_optimization_rejects_run_without_valid_result(tmp_path):
+    service = ResearchService(object(), object(), tmp_path)
+
+    with pytest.raises(ResearchError) as caught:
+        service.record_optimization(
+            _plan(),
+            {
+                "best_params": None,
+                "results": [
+                    {"error": "在指定区间内未产生买入信号"},
+                    {"error": "在指定区间内未产生买入信号"},
+                ],
+            },
+        )
+
+    assert caught.value.code == "INSUFFICIENT_DATA"
+    assert "未产生买入信号" in caught.value.message
+    assert service.store.list() == []
+
+
 def test_promotion_is_explicit_and_rechecks_staleness(tmp_path, monkeypatch):
     service = ResearchService(object(), object(), tmp_path)
     service.store.save(
