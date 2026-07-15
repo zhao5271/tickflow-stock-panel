@@ -104,6 +104,10 @@ class ExecutionPlan(BaseModel):
     adjust: Literal["forward"] = "forward"
     mode: Literal["position"] = "position"
     holding_days: int = Field(default=5, gt=0)
+    minute_fill: bool = False
+    signal_cutoff_time: str | None = None
+    entry_cutoff_time: str | None = None
+    exit_cutoff_time: str | None = None
 
 
 class ExperimentPlan(BaseModel):
@@ -129,6 +133,17 @@ class ExperimentPlan(BaseModel):
             raise ValueError("entry_fill 与 exit_fill 必须使用相同撮合口径")
         if self.asset_type == "etf" and self.execution.stamp_tax_pct != 0:
             raise ValueError("境内股票 ETF 的 stamp_tax_pct 必须为 0")
+        cutoffs = (
+            self.execution.signal_cutoff_time,
+            self.execution.entry_cutoff_time,
+            self.execution.exit_cutoff_time,
+        )
+        if any(cutoffs) and not self.execution.minute_fill:
+            raise ValueError("固定截点研究必须启用 minute_fill")
+        from app.backtest.cutoff import cutoff_minute
+        for value in cutoffs:
+            if value:
+                cutoff_minute(value)
         return self
 
     def canonical(self) -> dict[str, Any]:

@@ -222,3 +222,28 @@ def test_job_key_distinguishes_commission_and_stamp():
     assert k_none != k_comm
     assert k_none != k_stamp
     assert k_comm != k_stamp
+
+
+def test_job_key_distinguishes_cutoff_times():
+    from app.api.backtest import _make_job_key
+
+    base_args = (
+        "custom_mrlahun5_v2", None, "2025-01-01", "2025-12-31",
+        "close_t", "close_t", "close_t", 0.0002, 5.0, 2, 1.0,
+        8000.0, "equal", None, None,
+    )
+    first = _make_job_key(
+        *base_args,
+        minute_fill=True,
+        signal_cutoff_time="14:35",
+        entry_cutoff_time="14:35",
+        exit_cutoff_time="09:55",
+    )
+    later = _make_job_key(
+        *base_args,
+        minute_fill=True,
+        signal_cutoff_time="14:40",
+        entry_cutoff_time="14:40",
+        exit_cutoff_time="09:55",
+    )
+    assert first != later

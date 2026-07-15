@@ -92,6 +92,27 @@ def test_etf_plan_rejects_stamp_tax_and_normalizes_symbols():
         ExperimentPlan.model_validate(plan)
 
 
+def test_cutoff_plan_requires_minute_fill_and_preserves_times():
+    plan = _plan()
+    plan["asset_type"] = "stock"
+    plan["execution"].update(
+        {
+            "entry_fill": "close_t",
+            "exit_fill": "close_t",
+            "signal_cutoff_time": "14:35",
+            "entry_cutoff_time": "14:35",
+            "exit_cutoff_time": "09:55",
+        }
+    )
+    with pytest.raises(ValidationError, match="minute_fill"):
+        ExperimentPlan.model_validate(plan)
+
+    plan["execution"]["minute_fill"] = True
+    parsed = ExperimentPlan.model_validate(plan)
+    assert parsed.execution.signal_cutoff_time == "14:35"
+    assert parsed.execution.exit_cutoff_time == "09:55"
+
+
 def test_strategy_fingerprint_includes_transitive_signal_source(monkeypatch):
     from app.strategy.builtin import rsi_reclaim
 

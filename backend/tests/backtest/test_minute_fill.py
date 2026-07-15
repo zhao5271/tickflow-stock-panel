@@ -113,11 +113,21 @@ def test_load_minute_for_fills_returns_compact_arrays():
     # 关键断言: 紧凑 float64 数组, 非 object, 非 DataFrame
     assert isinstance(arr, np.ndarray)
     assert arr.dtype == np.float64
-    # 列顺序 = _MINUTE_NUMERIC_COLS (open=0, high=1, low=2, close=3, volume=4, amount=5)
-    assert arr.shape == (4, 6)
+    # 前 6 列为价格/量，末列为 minute_of_day。
+    assert arr.shape == (4, 7)
     # 端到端: load → resolve 不抛异常
     price = BacktestEngine._resolve_minute_fill(arr, None, "buy")
     assert price is not None and price > 0
+
+
+def test_cutoff_fill_requires_exact_minute_and_ignores_later_bars():
+    repo = _FakeRepo(_sample_minute_df())
+    arr = BacktestEngine._load_minute_for_fills(
+        repo, ["000001.SZ"], {"2024-01-02"}, "stock",
+    )[("000001.SZ", "2024-01-02")]
+
+    assert BacktestEngine._resolve_minute_fill(arr, None, "buy", 10 * 60) == 10.6
+    assert BacktestEngine._resolve_minute_fill(arr, None, "buy", 10 * 60 + 1) is None
 
 
 def test_load_minute_for_fills_handles_missing_dates():

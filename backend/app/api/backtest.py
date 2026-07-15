@@ -210,6 +210,10 @@ class StrategyBacktestRequest(BaseModel):
     mode: Literal["position", "full"] = "position"
     holding_days: int = 5
     asset_type: str = "stock"
+    minute_fill: bool = False
+    signal_cutoff_time: str | None = None
+    entry_cutoff_time: str | None = None
+    exit_cutoff_time: str | None = None
 
 
 @router.post("/strategy/run")
@@ -248,6 +252,10 @@ def strategy_run(req: StrategyBacktestRequest, request: Request):
         mode=req.mode,
         holding_days=req.holding_days,
         asset_type=req.asset_type,
+        minute_fill=req.minute_fill,
+        signal_cutoff_time=req.signal_cutoff_time,
+        entry_cutoff_time=req.entry_cutoff_time,
+        exit_cutoff_time=req.exit_cutoff_time,
     )
     result = svc.run(cfg)
     return asdict(result)
@@ -305,8 +313,11 @@ def _make_job_key(
     minute_fill: bool = False,
     minimum_commission_amount: float = 0.0,
     lot_size: int = 100,
+    signal_cutoff_time: str | None = None,
+    entry_cutoff_time: str | None = None,
+    exit_cutoff_time: str | None = None,
 ) -> str:
-    raw = f"{strategy_id}|{symbols}|{start}|{end}|{matching}|{entry_fill}|{exit_fill}|{fees_pct}|{slippage_bps}|{max_positions}|{max_exposure_pct}|{initial_capital}|{position_sizing}|{params}|{overrides}|{mode}|{holding_days}|{commission_pct}|{stamp_tax_pct}|{asset_type}|{minute_fill}|{minimum_commission_amount}|{lot_size}"
+    raw = f"{strategy_id}|{symbols}|{start}|{end}|{matching}|{entry_fill}|{exit_fill}|{fees_pct}|{slippage_bps}|{max_positions}|{max_exposure_pct}|{initial_capital}|{position_sizing}|{params}|{overrides}|{mode}|{holding_days}|{commission_pct}|{stamp_tax_pct}|{asset_type}|{minute_fill}|{minimum_commission_amount}|{lot_size}|{signal_cutoff_time}|{entry_cutoff_time}|{exit_cutoff_time}"
     return hashlib.md5(raw.encode()).hexdigest()[:12]
 
 
@@ -336,6 +347,9 @@ async def strategy_stream(
     holding_days: int = 5,
     asset_type: str = "stock",
     minute_fill: bool = False,
+    signal_cutoff_time: str | None = None,
+    entry_cutoff_time: str | None = None,
+    exit_cutoff_time: str | None = None,
 ):
     """SSE 流式策略回测: 实时推送进度, 完成后推送结果, 支持重连 (刷新/切页后恢复)。
 
@@ -380,6 +394,9 @@ async def strategy_stream(
         minute_fill=minute_fill,
         minimum_commission_amount=minimum_commission_amount,
         lot_size=lot_size,
+        signal_cutoff_time=signal_cutoff_time,
+        entry_cutoff_time=entry_cutoff_time,
+        exit_cutoff_time=exit_cutoff_time,
     )
 
     _cleanup_stale_jobs()
@@ -442,6 +459,9 @@ async def strategy_stream(
                 holding_days=int(holding_days),
                 asset_type=asset_type,
                 minute_fill=minute_fill,
+                signal_cutoff_time=signal_cutoff_time,
+                entry_cutoff_time=entry_cutoff_time,
+                exit_cutoff_time=exit_cutoff_time,
             )
 
             def _run_backtest():
@@ -540,6 +560,9 @@ async def strategy_cancel(request: Request):
         asset_type=_get("asset_type", "stock"),
         minimum_commission_amount=float(_get("minimum_commission_amount", "0")),
         lot_size=int(_get("lot_size", "100")),
+        signal_cutoff_time=_get("signal_cutoff_time") or None,
+        entry_cutoff_time=_get("entry_cutoff_time") or None,
+        exit_cutoff_time=_get("exit_cutoff_time") or None,
     )
     # 持锁读任务表: 与 _cleanup_stale_jobs 的 pop、stream 的写入互斥
     with _jobs_lock:
@@ -572,7 +595,8 @@ def _json_safe(obj):
 _OPT_BT_FIELDS = [
     "matching", "fees_pct", "commission_pct", "minimum_commission_amount", "stamp_tax_pct", "slippage_bps",
     "max_positions", "max_exposure_pct", "initial_capital", "position_sizing",
-    "lot_size", "mode", "holding_days", "asset_type",
+    "lot_size", "mode", "holding_days", "asset_type", "minute_fill",
+    "signal_cutoff_time", "entry_cutoff_time", "exit_cutoff_time",
 ]
 
 
@@ -585,6 +609,8 @@ def _opt_backtest_kwargs(
     matching, fees_pct, commission_pct, stamp_tax_pct, slippage_bps,
     max_positions, max_exposure_pct, initial_capital, position_sizing, mode, holding_days,
     asset_type="stock", minimum_commission_amount=0.0, lot_size=100,
+    minute_fill=False, signal_cutoff_time=None, entry_cutoff_time=None,
+    exit_cutoff_time=None,
 ) -> dict:
     return {
         "matching": matching,
@@ -601,6 +627,10 @@ def _opt_backtest_kwargs(
         "mode": mode,
         "holding_days": int(holding_days),
         "asset_type": asset_type,
+        "minute_fill": bool(minute_fill),
+        "signal_cutoff_time": signal_cutoff_time,
+        "entry_cutoff_time": entry_cutoff_time,
+        "exit_cutoff_time": exit_cutoff_time,
     }
 
 
@@ -631,6 +661,10 @@ async def optimize_stream(
     mode: str = "position",
     holding_days: int = 5,
     asset_type: str = "stock",
+    minute_fill: bool = False,
+    signal_cutoff_time: str | None = None,
+    entry_cutoff_time: str | None = None,
+    exit_cutoff_time: str | None = None,
     experiment_plan: str | None = None,
 ):
     """SSE 流式参数优化: 并行跑各参数组回测, 按 objective 排序。
@@ -664,6 +698,7 @@ async def optimize_stream(
         matching, fees_pct, commission_pct, stamp_tax_pct, slippage_bps,
         max_positions, max_exposure_pct, initial_capital, position_sizing, mode, holding_days,
         asset_type, minimum_commission_amount, lot_size,
+        minute_fill, signal_cutoff_time, entry_cutoff_time, exit_cutoff_time,
     )
     bt_sig = "|".join(f"{k}={bt_kwargs[k]}" for k in _OPT_BT_FIELDS)
     key_overrides = f"{overrides}|experiment_plan={hashlib.sha256((experiment_plan or '').encode()).hexdigest()}"
@@ -842,6 +877,10 @@ async def walkforward_stream(
     mode: str = "position",
     holding_days: int = 5,
     asset_type: str = "stock",
+    minute_fill: bool = False,
+    signal_cutoff_time: str | None = None,
+    entry_cutoff_time: str | None = None,
+    exit_cutoff_time: str | None = None,
     experiment_plan: str | None = None,
 ):
     """SSE 流式 walk-forward: 每折训练区间网格优化 -> 测试区间 OOS 回测。
@@ -869,6 +908,7 @@ async def walkforward_stream(
         matching, fees_pct, commission_pct, stamp_tax_pct, slippage_bps,
         max_positions, max_exposure_pct, initial_capital, position_sizing, mode, holding_days,
         asset_type, minimum_commission_amount, lot_size,
+        minute_fill, signal_cutoff_time, entry_cutoff_time, exit_cutoff_time,
     )
     bt_sig = "|".join(f"{k}={bt_kwargs[k]}" for k in _OPT_BT_FIELDS)
     windows = f"{train_days}/{test_days}/{step_days}"

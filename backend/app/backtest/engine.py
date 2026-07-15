@@ -59,6 +59,8 @@ class MatcherConfig:
     # 分钟K精确成交: 开启后, 信号触发日的成交价用当日分钟K优化
     # (有参考线→穿越价, 无参考线→VWAP)。数据缺失时降级为日K口径。
     minute_fill: bool = False
+    entry_cutoff_time: str | None = None
+    exit_cutoff_time: str | None = None
 
     def __post_init__(self) -> None:
         # 解析最终口径: 优先 entry_fill/exit_fill, 否则回退到 matching (向后兼容)。
@@ -70,6 +72,19 @@ class MatcherConfig:
             raise ValueError("minimum_commission_amount 必须为非负数")
         if isinstance(self.lot_size, bool) or not isinstance(self.lot_size, int) or self.lot_size <= 0:
             raise ValueError("lot_size 必须为正整数")
+        if (self.entry_cutoff_time or self.exit_cutoff_time) and not self.minute_fill:
+            raise ValueError("固定截点成交必须启用 minute_fill")
+        from app.backtest.cutoff import cutoff_minute
+        for value in (self.entry_cutoff_time, self.exit_cutoff_time):
+            if value:
+                cutoff_minute(value)
+
+    def fill_cutoff_minute(self, side: str) -> int | None:
+        value = self.entry_cutoff_time if side == "buy" else self.exit_cutoff_time
+        if not value:
+            return None
+        from app.backtest.cutoff import cutoff_minute
+        return cutoff_minute(value)
 
     def _commission_pct(self) -> float:
         # commission_pct 显式给出时优先, 否则回退 fees_pct (向后兼容双边佣金)。
@@ -623,8 +638,9 @@ class BacktestEngine:
         if config.minute_fill:
             _trigger_dates: set[str] = set()
             _trigger_symbols: set[str] = set()
+            strict_cutoff = bool(config.entry_cutoff_time or config.exit_cutoff_time)
             for _idx in range(n):
-                if ent[_idx] or ext[_idx]:
+                if strict_cutoff or ent[_idx] or ext[_idx]:
                     _trigger_dates.add(self._date_str(panel_dates[_idx]))
                     _trigger_symbols.add(str(panel_symbols[_idx]))
             if _trigger_dates and _trigger_symbols:
@@ -636,13 +652,16 @@ class BacktestEngine:
                         minute_cache[_key] = _marr
 
         def _refill_price(idx: int, side: str, daily_price: float) -> float:
-            if not config.minute_fill or not minute_cache:
+            cutoff = config.fill_cutoff_minute(side)
+            if not config.minute_fill:
                 return daily_price
+            if not minute_cache:
+                return float("nan") if cutoff is not None else daily_price
             _sym = str(panel_symbols[idx])
             _d = self._date_str(panel_dates[idx])
             _marr = minute_cache.get((_sym, _d))
             if _marr is None:
-                return daily_price
+                return float("nan") if cutoff is not None else daily_price
             _ref = None
             for _col in ("ma5", "ma10", "ma20"):
                 if _col in panel.columns:
@@ -653,7 +672,9 @@ class BacktestEngine:
                             break
                     except (TypeError, ValueError):
                         pass
-            _precise = self._resolve_minute_fill(_marr, _ref, side)
+            _precise = self._resolve_minute_fill(_marr, _ref, side, cutoff)
+            if _precise is None and cutoff is not None:
+                return float("nan")
             return _precise if _precise is not None else daily_price
 
         has_volume = "volume" in panel.columns
@@ -963,12 +984,14 @@ class BacktestEngine:
         minute_arr: np.ndarray,
         ref_price: float | None,
         side: str,
+        cutoff_minute: int | None = None,
     ) -> float | None:
         """用当日分钟K确定精确成交价。
 
         Args:
             minute_arr: float64 2D 数组, 列顺序 = _MINUTE_NUMERIC_COLS
-                        [open(0), high(1), low(2), close(3), volume(4), amount(5)]
+                        [open(0), high(1), low(2), close(3), volume(4), amount(5),
+                         minute_of_day(6)]
                         (缺失的尾部列直接不存在, 用 shape 判断)
             ref_price: 信号参考线价格 (如 MA5 值); None 表示无参考线
             side: "buy" 或 "sell", 决定穿越方向
@@ -980,12 +1003,26 @@ class BacktestEngine:
             return None
 
         ncols = minute_arr.shape[1] if minute_arr.ndim == 2 else 1
+        if cutoff_minute is not None:
+            if ncols <= 6:
+                return None
+            times = minute_arr[:, 6]
+            exact = np.isfinite(times) & (times == cutoff_minute)
+            if not np.any(exact):
+                return None
+            minute_arr = minute_arr[np.isfinite(times) & (times <= cutoff_minute)]
+            if len(minute_arr) == 0:
+                return None
+            ncols = minute_arr.shape[1]
         opens = minute_arr[:, 0]
         highs = minute_arr[:, 1] if ncols > 1 else opens
         lows = minute_arr[:, 2] if ncols > 2 else opens
         closes = minute_arr[:, 3] if ncols > 3 else opens
         volumes = minute_arr[:, 4] if ncols > 4 else None
         amounts = minute_arr[:, 5] if ncols > 5 else None
+
+        if cutoff_minute is not None:
+            return float(closes[-1]) if np.isfinite(closes[-1]) else None
 
         # 有参考线 → 穿越价成交 (逻辑同止损: 找价格穿越参考线的时刻)
         if ref_price is not None and ref_price > 0 and np.isfinite(ref_price):
@@ -1013,7 +1050,7 @@ class BacktestEngine:
 
         return float(closes[-1]) if np.isfinite(closes[-1]) else None
 
-    # 分钟K cache 存储的数值列及固定顺序 (_resolve_minute_fill 按此顺序整数索引)。
+    # 分钟K cache 存储的价格/量列；装载时末尾追加 minute_of_day。
     _MINUTE_NUMERIC_COLS = ["open", "high", "low", "close", "volume", "amount"]
 
     @staticmethod
@@ -1055,14 +1092,20 @@ class BacktestEngine:
                 continue
             # 按 (symbol, 日期) 分组, 每组转紧凑 float64 数组存入 cache
             df = df.with_columns(
-                pl.col("datetime").dt.strftime("%Y-%m-%d").alias("_d_str")
+                [
+                    pl.col("datetime").dt.strftime("%Y-%m-%d").alias("_d_str"),
+                    (
+                        pl.col("datetime").dt.hour().cast(pl.Int32) * 60
+                        + pl.col("datetime").dt.minute().cast(pl.Int32)
+                    ).alias("_minute_of_day"),
+                ]
             )
             for sub in df.partition_by(["symbol", "_d_str"], as_dict=False):
                 if sub.is_empty():
                     continue
                 sym = sub["symbol"][0]
                 d_str = sub["_d_str"][0]
-                cols = [c for c in numeric_cols if c in sub.columns]
+                cols = [c for c in numeric_cols if c in sub.columns] + ["_minute_of_day"]
                 cache[(sym, d_str)] = sub.select(
                     [pl.col(c).cast(pl.Float64) for c in cols]
                 ).to_numpy()
@@ -1176,8 +1219,9 @@ class BacktestEngine:
         if config.minute_fill:
             trigger_dates: set[str] = set()
             trigger_symbols: set[str] = set()
+            strict_cutoff = bool(config.entry_cutoff_time or config.exit_cutoff_time)
             for idx in range(n):
-                if ent[idx] or ext[idx]:
+                if strict_cutoff or ent[idx] or ext[idx]:
                     trigger_dates.add(self._date_str(panel_dates[idx]))
                     trigger_symbols.add(str(panel_symbols[idx]))
             if trigger_dates and trigger_symbols:
@@ -1193,13 +1237,16 @@ class BacktestEngine:
 
         def _refill_price(idx: int, side: str, daily_price: float) -> float:
             """分钟K精确成交价; 无数据则降级为 daily_price。"""
-            if not config.minute_fill or not minute_cache:
+            cutoff = config.fill_cutoff_minute(side)
+            if not config.minute_fill:
                 return daily_price
+            if not minute_cache:
+                return float("nan") if cutoff is not None else daily_price
             sym = str(panel_symbols[idx])
             d_str = self._date_str(panel_dates[idx])
             marr = minute_cache.get((sym, d_str))
             if marr is None:
-                return daily_price
+                return float("nan") if cutoff is not None else daily_price
             # 参考线: 从 panel 取 ma5/ma10/ma20 作为近似 (均线类信号)
             ref = None
             for col in ("ma5", "ma10", "ma20"):
@@ -1212,7 +1259,9 @@ class BacktestEngine:
                             break
                     except (TypeError, ValueError):
                         pass
-            precise = self._resolve_minute_fill(marr, ref, side)
+            precise = self._resolve_minute_fill(marr, ref, side, cutoff)
+            if precise is None and cutoff is not None:
+                return float("nan")
             return precise if precise is not None else daily_price
 
         equity_curve: list[dict] = []

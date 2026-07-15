@@ -366,6 +366,10 @@ class ResearchService:
             "mode": execution.mode,
             "holding_days": execution.holding_days,
             "asset_type": plan.asset_type,
+            "minute_fill": execution.minute_fill,
+            "signal_cutoff_time": execution.signal_cutoff_time,
+            "entry_cutoff_time": execution.entry_cutoff_time,
+            "exit_cutoff_time": execution.exit_cutoff_time,
         }
 
     def _run_holdout(self, plan, params, service, kwargs, cancel_event) -> dict[str, Any]:

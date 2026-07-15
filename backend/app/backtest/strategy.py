@@ -49,12 +49,25 @@ class StrategyBacktestConfig:
     holding_days: int = 5
     # 分钟K精确成交: 开启后用当日分钟K确定穿越价/VWAP (需 Pro+ 分钟K能力)
     minute_fill: bool = False
+    signal_cutoff_time: str | None = None
+    entry_cutoff_time: str | None = None
+    exit_cutoff_time: str | None = None
 
     def __post_init__(self) -> None:
         if self.entry_fill is None:
             self.entry_fill = self.matching
         if self.exit_fill is None:
             self.exit_fill = self.matching
+        if (self.signal_cutoff_time or self.entry_cutoff_time or self.exit_cutoff_time) and not self.minute_fill:
+            raise ValueError("固定截点回测必须启用 minute_fill")
+        from app.backtest.cutoff import cutoff_minute
+        for value in (
+            self.signal_cutoff_time,
+            self.entry_cutoff_time,
+            self.exit_cutoff_time,
+        ):
+            if value:
+                cutoff_minute(value)
 
 
 @dataclass
@@ -158,6 +171,22 @@ class StrategyBacktestService:
         timing_ms["load_panel"] = round((time.perf_counter() - t_load) * 1000, 1)
         if panel.is_empty():
             return _err("无数据，请检查日期范围或先运行盘后管道")
+        if config.signal_cutoff_time:
+            from app.backtest.cutoff import rebuild_signal_panel
+            cutoff_result = rebuild_signal_panel(
+                panel,
+                self.engine.repo,
+                start=config.start,
+                end=config.end,
+                cutoff_time=config.signal_cutoff_time,
+                asset_type=config.asset_type,
+            )
+            if cutoff_result.missing:
+                return _err(
+                    "insufficient_data: 固定截点分钟数据不完整 "
+                    f"({len(cutoff_result.missing)} 个标的交易日缺失)"
+                )
+            panel = cutoff_result.panel
 
         formal_range = self._date_range_mask(panel, config.start, config.end)
         if not formal_range.any():
@@ -223,6 +252,8 @@ class StrategyBacktestService:
             position_sizing=config.position_sizing,
             lot_size=config.lot_size,
             minute_fill=config.minute_fill,
+            entry_cutoff_time=config.entry_cutoff_time,
+            exit_cutoff_time=config.exit_cutoff_time,
         )
         # 撮合 — full 为全候选独立执行；position 为账户级仓位模拟。
         if config.mode == "full":
