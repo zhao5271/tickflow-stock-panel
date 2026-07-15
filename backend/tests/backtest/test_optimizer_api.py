@@ -24,6 +24,15 @@ def test_job_key_distinguishes_grid_and_objective():
     assert base != _make_opt_job_key("s", None, None, None, '{"p":[1,2]}', "sharpe", None, sig)   # objective 不同
 
 
+def test_backtest_kwargs_preserve_asset_type():
+    bt = _opt_backtest_kwargs(
+        "open_t+1", 0.0002, None, None, 5.0, 10, 1.0, 1e6,
+        "equal", "position", 5, "etf",
+    )
+    assert bt["asset_type"] == "etf"
+    assert "asset_type" in _OPT_BT_FIELDS
+
+
 def test_cancel_looks_up_job_by_echoed_key():
     """重构后: cancel 直接用 stream 回吐的 job_key 查表, 不再重算参数。
 
