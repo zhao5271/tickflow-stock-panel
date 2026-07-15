@@ -82,3 +82,11 @@ def test_partial_override_keeps_other_default():
     detail = _strategy_detail(s, overrides={"entry_signals": ["signal_x"]})
     assert detail["entry_signals"] == ["signal_x"]
     assert detail["exit_signals"] == ["signal_ma20_breakdown"]
+
+
+def test_display_limit_uses_meta_default_and_allows_override():
+    s = _make_strategy(entry_signals=[], exit_signals=[])
+    s.meta["display_limit"] = 5
+
+    assert _strategy_detail(s, overrides=None)["display_limit"] == 5
+    assert _strategy_detail(s, overrides={"display_limit": 3})["display_limit"] == 3
