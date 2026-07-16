@@ -230,6 +230,10 @@ class ResearchService:
         return record
 
     def promote(self, strategy_id: str, asset_type: str, run_id: str) -> dict[str, Any]:
+        if hasattr(self.strategy_engine, "get"):
+            strategy = self._strategy(strategy_id)
+            if strategy.meta.get("promotion_allowed") is False:
+                raise ResearchError("PROMOTION_NOT_ALLOWED", "该策略仅用于模拟研究, 禁止升级")
         record = self.store.get(run_id)
         if record is None:
             raise ResearchError("RESEARCH_RUN_NOT_FOUND", f"研究运行不存在: {run_id}")

@@ -89,6 +89,8 @@ def _strategy_detail(s: StrategyDef, overrides: dict | None = None) -> dict:
         ),
         "signal_semantics": s.meta.get("signal_semantics", {}),
         "data_requirements": s.meta.get("data_requirements", {}),
+        "simulation_only": s.meta.get("simulation_only", False),
+        "promotion_allowed": s.meta.get("promotion_allowed", True),
         "basic_filter": bf,
         "params": s.meta.get("params", []),
         "params_defaults": params_defaults,

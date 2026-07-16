@@ -51,6 +51,16 @@ def _safe(result_dict: dict) -> dict:
     return result_dict
 
 
+def _deep_safe(value: Any) -> Any:
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {key: _deep_safe(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_deep_safe(item) for item in value]
+    return value
+
+
 _EXT_IDENT_RE = re.compile(r"^[A-Za-z0-9_]+$")
 
 
@@ -287,7 +297,7 @@ def strategies(
     else:
         load_errors = []
 
-    return {"presets": presets, "load_errors": load_errors}
+    return _deep_safe({"presets": presets, "load_errors": load_errors})
 
 
 @router.post("/run")

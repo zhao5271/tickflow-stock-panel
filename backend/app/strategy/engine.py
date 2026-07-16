@@ -111,6 +111,7 @@ class StrategyDef:
     lookback_days: int
     source: str  # "builtin" | "custom" | "ai"
     file_path: Path | None = None
+    exit_history_fn: Callable[[pl.DataFrame, dict], pl.DataFrame] | None = None
 
 
 @dataclass
@@ -239,6 +240,7 @@ class StrategyEngine:
             lookback_days=int(getattr(mod, "LOOKBACK_DAYS", meta.get("lookback_days", 1)) or 1),
             source=source,
             file_path=path,
+            exit_history_fn=getattr(mod, "exit_history", None),
         )
 
     def reload(self) -> None:

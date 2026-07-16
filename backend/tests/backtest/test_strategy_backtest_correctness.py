@@ -52,6 +52,7 @@ class _EngineStub:
         self.load_args = None
         self.sim_panel: pl.DataFrame | None = None
         self.sim_entries: pl.Series | None = None
+        self.sim_exits: pl.Series | None = None
 
     def load_panel(self, symbols, start: date, end: date, columns=None, asset_type: str = "stock") -> pl.DataFrame:
         self.load_args = (symbols, start, end)
@@ -61,6 +62,7 @@ class _EngineStub:
     def simulate_portfolio(self, panel, entries, exits, config, progress_cb=None, cancel_event=None, entry_signal_ids=None, exit_signal_ids=None) -> SimResult:
         self.sim_panel = panel
         self.sim_entries = entries
+        self.sim_exits = exits
         return SimResult(
             equity_curve=[{"date": "2024-01-01", "value": config.initial_capital}],
             drawdown_curve=[{"date": "2024-01-01", "value": 0.0}],
@@ -108,6 +110,44 @@ def test_basic_filter_only_limits_entries_not_panel_rows():
     assert engine.sim_entries.to_list() == [True, False, True]
     assert engine.load_args is not None
     assert engine.load_args[1] < start  # warmup 只用于计算, 不参与正式交易
+
+
+def test_strategy_local_history_exit_is_forwarded_to_simulator():
+    start = date(2024, 1, 1)
+    panel = pl.DataFrame(
+        {
+            "symbol": ["A", "A", "A"],
+            "name": ["A", "A", "A"],
+            "date": [start + timedelta(days=i) for i in range(3)],
+            "open": [10.0, 10.0, 9.0],
+            "high": [10.0, 10.0, 9.0],
+            "low": [10.0, 9.0, 8.0],
+            "close": [10.0, 9.0, 8.0],
+            "volume": [100_000.0] * 3,
+            "amount": [1_000_000.0] * 3,
+            "signal_limit_up": [False] * 3,
+            "signal_limit_down": [False] * 3,
+        }
+    )
+    strategy = _strategy(
+        exit_history_fn=lambda frame, params: frame.filter(pl.col("date") == start + timedelta(days=2))
+    )
+    engine = _EngineStub(panel)
+    service = StrategyBacktestService(engine=engine, strategy_engine=_StrategyEngineStub(strategy))
+
+    service.run(
+        StrategyBacktestConfig(
+            strategy_id="test",
+            symbols=None,
+            start=start,
+            end=start + timedelta(days=2),
+            matching="close_t",
+            mode="position",
+        )
+    )
+
+    assert engine.sim_exits is not None
+    assert engine.sim_exits.to_list() == [False, False, True]
 
 
 def test_score_normalizes_inside_strategy_candidate_universe():

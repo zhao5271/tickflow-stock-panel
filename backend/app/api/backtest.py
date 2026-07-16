@@ -821,6 +821,17 @@ async def optimize_stream(
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 
 
+@router.post("/optimize/stream")
+async def optimize_stream_post(request: Request):
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=422, detail="研究参数必须是 JSON 对象")
+    try:
+        return await optimize_stream(request=request, **body)
+    except TypeError as exc:
+        raise HTTPException(status_code=422, detail=f"研究参数无效: {exc}") from exc
+
+
 @router.post("/optimize/cancel")
 async def optimize_cancel(request: Request):
     """取消优化任务 — 前端传 stream 首事件回吐的 job_key, 后端直接查表。
@@ -1040,6 +1051,17 @@ async def walkforward_stream(
             raise
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+
+@router.post("/walkforward/stream")
+async def walkforward_stream_post(request: Request):
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=422, detail="研究参数必须是 JSON 对象")
+    try:
+        return await walkforward_stream(request=request, **body)
+    except TypeError as exc:
+        raise HTTPException(status_code=422, detail=f"研究参数无效: {exc}") from exc
 
 
 @router.post("/walkforward/cancel")

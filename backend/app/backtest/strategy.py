@@ -212,7 +212,7 @@ class StrategyBacktestService:
 
         entry_mask = self._build_entry_mask_from_candidate(panel, candidate_mask, s, entry_signals)
         entry_mask = entry_mask & formal_range
-        raw_exit_mask = self._build_signal_mask(panel, exit_signals, "_exit")
+        raw_exit_mask = self._build_exit_mask(panel, s, params, exit_signals)
         exit_mask = raw_exit_mask & (self._date_range_mask(panel, config.start, load_end) if config.mode == "full" else formal_range)
         timing_ms["signals_score"] = round((time.perf_counter() - t_signal) * 1000, 1)
 
@@ -530,6 +530,32 @@ class StrategyBacktestService:
         if s.filter_history_fn or s.filter_fn:
             return candidate_mask
         return pl.Series("_entry", [False] * len(panel), dtype=pl.Boolean)
+
+    def _build_exit_mask(
+        self,
+        panel: pl.DataFrame,
+        s: StrategyDef,
+        params: dict,
+        exit_signals: list[str],
+    ) -> pl.Series:
+        """Combine ordinary signal columns with a strategy-local historical exit."""
+        result = self._build_signal_mask(panel, exit_signals, "_exit")
+        if not s.exit_history_fn:
+            return result
+        try:
+            hit_df = s.exit_history_fn(panel, params)
+            if hit_df is None or hit_df.is_empty():
+                return result
+            hits = hit_df.select(["symbol", "date"]).unique()
+            marked = panel.select(["symbol", "date"]).join(
+                hits.with_columns(pl.lit(True).alias("_history_exit")),
+                on=["symbol", "date"],
+                how="left",
+            )
+            return result | marked["_history_exit"].fill_null(False).cast(pl.Boolean)
+        except Exception as exc:
+            logger.warning("strategy exit_history_fn failed: %s", exc)
+            return result
 
     def _build_entry_mask(
         self,
