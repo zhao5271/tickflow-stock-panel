@@ -81,6 +81,13 @@ def test_experiment_plan_requires_explicit_personal_broker_profile():
         ExperimentPlan.model_validate(plan)
 
 
+def test_experiment_plan_accepts_explicit_five_hundred_thousand_capital():
+    plan = _plan()
+    plan["profiles"]["personal"]["initial_capital"] = 500_000
+    parsed = ExperimentPlan.model_validate(plan)
+    assert parsed.profiles.personal.initial_capital == 500_000
+
+
 def test_etf_plan_rejects_stamp_tax_and_normalizes_symbols():
     plan = _plan()
     plan["universe"]["symbols"] = ["510300", "159915"]

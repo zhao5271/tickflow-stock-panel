@@ -531,6 +531,31 @@ def _write_minute_partition(df: pl.DataFrame, minute_dir) -> int:
     return written
 
 
+def replace_minute_partition_symbols(df: pl.DataFrame, minute_dir) -> int:
+    """Replace complete symbol/day minute series instead of mixing frequencies."""
+    if df.is_empty() or "datetime" not in df.columns or "symbol" not in df.columns:
+        return 0
+    normalized = df.filter(pl.col("datetime").is_not_null()).with_columns(
+        pl.col("datetime").dt.date().alias("_trade_date")
+    )
+    written = 0
+    for day_df in normalized.partition_by("_trade_date"):
+        trade_date = day_df["_trade_date"][0]
+        incoming = day_df.drop("_trade_date")
+        symbols = incoming["symbol"].unique().to_list()
+        out = minute_dir / f"date={trade_date}" / "part.parquet"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        if out.exists():
+            existing = pl.read_parquet(out).filter(~pl.col("symbol").is_in(symbols))
+            incoming = pl.concat([existing, incoming], how="diagonal_relaxed")
+        incoming = incoming.unique(subset=["symbol", "datetime"], keep="last").sort(
+            ["symbol", "datetime"]
+        )
+        _atomic_write_parquet(incoming, out)
+        written += day_df.height
+    return written
+
+
 def sync_minute_batch(
     symbols: list[str],
     start_time: datetime | None = None,
@@ -564,9 +589,13 @@ def sync_minute_batch(
         from app.data_providers import custom as custom_sources
         if custom_sources.provider_has_dataset(provider_name, "minute"):
             provider = custom_sources.get_provider(provider_name)
-            return provider.get_minute(
+            custom_frame = provider.get_minute(
                 symbols, start_time=start_time, end_time=end_time, on_chunk_done=on_chunk_done,
             )
+            if on_segment and not custom_frame.is_empty():
+                on_segment(custom_frame)
+                return pl.DataFrame()
+            return custom_frame
         # 未配置 minute → 回退 TickFlow
 
     tf = get_client()
@@ -861,9 +890,14 @@ def sync_and_persist_minute(
     # 全量攒内存曾导致 1 年全市场分钟 K OOM 卡死 (3 亿行 / 数十 GB)。
     minute_dir = repo.store.data_dir / "kline_minute"
     written_box = [0]  # list 闭包, 绕过 Python 闭包外层赋值
+    replace_existing = bool(
+        minute_is_custom
+        and getattr(custom_sources.get_provider(minute_provider), "replace_existing_minute", False)
+    )
 
     def _persist(seg_df: pl.DataFrame) -> None:
-        written_box[0] += _write_minute_partition(seg_df, minute_dir)
+        writer = replace_minute_partition_symbols if replace_existing else _write_minute_partition
+        written_box[0] += writer(seg_df, minute_dir)
 
     segment_days = preferences.get_minute_sync_segment_days()
     sync_minute_batch(

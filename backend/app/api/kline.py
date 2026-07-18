@@ -493,6 +493,95 @@ def get_minute_batch(request: Request, body: dict):
     return {"data": result}
 
 
+@router.post("/minute-coverage")
+def get_minute_coverage(request: Request, body: dict):
+    """Return day-level minute coverage without transferring raw bars."""
+    symbols = body.get("symbols")
+    cutoffs = body.get("cutoffs") or []
+    try:
+        start = date.fromisoformat(str(body.get("start")))
+        end = date.fromisoformat(str(body.get("end")))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="start/end 必须是 ISO 日期") from exc
+    if not isinstance(symbols, list) or not symbols:
+        raise HTTPException(status_code=400, detail="symbols 必须是非空数组")
+    if not isinstance(cutoffs, list) or any(not isinstance(value, str) for value in cutoffs):
+        raise HTTPException(status_code=400, detail="cutoffs 必须是时间字符串数组")
+    for value in cutoffs:
+        try:
+            hour, minute = (int(part) for part in value.split(":"))
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=f"无效截点: {value}") from exc
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            raise HTTPException(status_code=400, detail=f"无效截点: {value}")
+
+    normalized_symbols = sorted(
+        {str(value).strip().upper() for value in symbols if str(value).strip()}
+    )
+    symbol_placeholders = ",".join("?" for _ in normalized_symbols)
+    cutoff_columns = ", ".join(
+        f"max(CASE WHEN strftime(datetime, '%H:%M') = ? THEN 1 ELSE 0 END) AS cutoff_{index}"
+        for index in range(len(cutoffs))
+    )
+    select_cutoffs = f", {cutoff_columns}" if cutoff_columns else ""
+    sql = f"""
+        SELECT symbol, CAST(datetime AS DATE) AS trade_date,
+               min(datetime) AS earliest_minute, max(datetime) AS latest_minute
+               {select_cutoffs}
+        FROM kline_minute
+        WHERE symbol IN ({symbol_placeholders})
+          AND CAST(datetime AS DATE) BETWEEN ? AND ?
+        GROUP BY symbol, trade_date
+        ORDER BY symbol, trade_date
+    """
+    params = [*cutoffs, *normalized_symbols, start, end]
+    rows = request.app.state.repo.execute_all(sql, params)
+    daily_rows = request.app.state.repo.execute_all(
+        f"""
+        SELECT DISTINCT symbol, CAST(date AS DATE) AS trade_date
+        FROM kline_daily
+        WHERE symbol IN ({symbol_placeholders})
+          AND CAST(date AS DATE) BETWEEN ? AND ?
+        ORDER BY symbol, trade_date
+        """,
+        [*normalized_symbols, start, end],
+    )
+    expected_dates: dict[str, list[str]] = {
+        symbol: [] for symbol in normalized_symbols
+    }
+    for symbol, trade_date in daily_rows:
+        expected_dates.setdefault(symbol, []).append(str(trade_date))
+    data = [
+        {
+            "symbol": row[0],
+            "date": row[1],
+            "earliest_minute": row[2],
+            "latest_minute": row[3],
+            "cutoffs": {
+                cutoff: bool(row[4 + index])
+                for index, cutoff in enumerate(cutoffs)
+            },
+        }
+        for row in rows
+    ]
+    import json
+    source_metadata = {}
+    source_path = request.app.state.repo.store.data_dir / "kline_minute" / "_source.json"
+    if source_path.exists():
+        try:
+            source_metadata = json.loads(source_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            source_metadata = {}
+    from app.services import preferences
+    return {
+        "provider": source_metadata.get("provider") or preferences.get_minute_data_provider(),
+        "frequency": source_metadata.get("frequency") or "stored",
+        "source_metadata": source_metadata,
+        "expected_dates": expected_dates,
+        "rows": data,
+    }
+
+
 @router.get("/minute")
 def get_minute(
     request: Request,
@@ -636,6 +725,13 @@ async def sync_minute(request: Request):
         pass
     override_days = body.get("days")
     extend_flag = body.get("extend")
+    requested_symbols = body.get("symbols")
+    if requested_symbols is not None:
+        if not isinstance(requested_symbols, list) or not requested_symbols:
+            raise HTTPException(status_code=400, detail="symbols 必须是非空数组")
+        if any(not isinstance(value, str) or not value.strip() for value in requested_symbols):
+            raise HTTPException(status_code=400, detail="symbols 包含无效代码")
+        requested_symbols = sorted({value.strip().upper() for value in requested_symbols})
 
     # 分钟K全市场同步是长任务(数据量是日K的 ~240 倍),用更宽松的卡死阈值
     job_id, is_new = job_store.create(timeout_s=LONG_JOB_TIMEOUT_S)
@@ -654,16 +750,19 @@ async def sync_minute(request: Request):
         try:
             job_store.start(job_id)
             progress("sync_minute", 5, "解析标的池…")
-            universe = sorted(set(get_pool("watchlist")) | set(get_pool("CN_Equity_A")))
-            # 补充 instruments 全量标的，覆盖北交所、新股等
-            inst_path = repo.store.data_dir / "instruments" / "instruments.parquet"
-            if inst_path.exists():
-                try:
-                    import polars as pl
-                    inst = pl.read_parquet(inst_path, columns=["symbol"])
-                    universe = sorted(set(universe) | set(inst["symbol"].to_list()))
-                except Exception:  # noqa: BLE001
-                    pass
+            if requested_symbols is not None:
+                universe = requested_symbols
+            else:
+                universe = sorted(set(get_pool("watchlist")) | set(get_pool("CN_Equity_A")))
+                # 补充 instruments 全量标的，覆盖北交所、新股等
+                inst_path = repo.store.data_dir / "instruments" / "instruments.parquet"
+                if inst_path.exists():
+                    try:
+                        import polars as pl
+                        inst = pl.read_parquet(inst_path, columns=["symbol"])
+                        universe = sorted(set(universe) | set(inst["symbol"].to_list()))
+                    except Exception:  # noqa: BLE001
+                        pass
             progress("sync_minute", 10, f"标的池 {len(universe)} 只")
 
             days = override_days if override_days else get_minute_sync_days()
@@ -1013,4 +1112,3 @@ async def rebuild_enriched(request: Request):
 # 长时间任务专用线程池（隔离于 FastAPI 默认线程池，防止阻塞请求处理）
 import concurrent.futures as _cf
 _long_task_executor = _cf.ThreadPoolExecutor(max_workers=2, thread_name_prefix="long-task")
-

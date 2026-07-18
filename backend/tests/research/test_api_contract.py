@@ -7,6 +7,7 @@ from fastapi import HTTPException
 
 from app.api import screener as screener_api
 from app.api import strategy as strategy_api
+from app.api import kline as kline_api
 from app.research.service import ResearchError
 
 
@@ -95,6 +96,7 @@ def test_strategy_validation_contract(monkeypatch, tmp_path):
         "validation_status": "experimental",
         "stale": True,
         "reasons": ["策略代码或信号语义已变化"],
+        "folds": [{"trades": [{"entry_score": float("nan")}]}],
     }
 
     class ResearchStub:
@@ -112,7 +114,8 @@ def test_strategy_validation_contract(monkeypatch, tmp_path):
         "rsi_reclaim", _request(tmp_path), asset_type="etf"
     )
 
-    assert result == expected
+    assert result["strategy_id"] == expected["strategy_id"]
+    assert result["folds"][0]["trades"][0]["entry_score"] is None
 
 
 def test_strategy_promote_contract_and_error_code(monkeypatch, tmp_path):
@@ -157,3 +160,45 @@ def test_strategy_router_exposes_validation_before_generic_run_route():
 
     assert ("/api/strategies/{strategy_id}/validation", "GET") in routes
     assert ("/api/strategies/{strategy_id}/promote", "POST") in routes
+
+
+def test_minute_coverage_returns_symbol_daily_dates(tmp_path):
+    class RepoStub:
+        store = SimpleNamespace(data_dir=tmp_path)
+
+        @staticmethod
+        def execute_all(sql, params):
+            if "FROM kline_minute" in sql:
+                return [
+                    (
+                        "000001.SZ",
+                        "2025-01-02",
+                        "2025-01-02 09:35:00",
+                        "2025-01-02 15:00:00",
+                        1,
+                    )
+                ]
+            if "FROM kline_daily" in sql:
+                return [
+                    ("000001.SZ", "2025-01-02"),
+                    ("000001.SZ", "2025-01-06"),
+                ]
+            raise AssertionError(sql)
+
+    request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(repo=RepoStub()))
+    )
+    result = kline_api.get_minute_coverage(
+        request,
+        {
+            "symbols": ["000001.SZ"],
+            "start": "2025-01-02",
+            "end": "2025-01-06",
+            "cutoffs": ["14:35"],
+        },
+    )
+
+    assert result["expected_dates"] == {
+        "000001.SZ": ["2025-01-02", "2025-01-06"]
+    }
+    assert result["rows"][0]["cutoffs"] == {"14:35": True}

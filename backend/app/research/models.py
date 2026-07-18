@@ -84,8 +84,6 @@ class ProfilesPlan(BaseModel):
     @model_validator(mode="after")
     def validate_personal_profile(self) -> ProfilesPlan:
         personal = self.personal
-        if personal.initial_capital != 8_000:
-            raise ValueError("profiles.personal.initial_capital 必须为 8000")
         if personal.minimum_commission_amount != 5:
             raise ValueError("profiles.personal.minimum_commission_amount 必须为 5")
         if personal.lot_size != 100:

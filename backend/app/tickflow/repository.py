@@ -1317,7 +1317,7 @@ class KlineRepository:
 
         与 get_minute_range 的区别: 后者扫描 [start, end] 区间全部日期的 parquet
         (触发日稀疏时会读大量无关日期 → 爆内存); 本方法只读 dates 里列出的日期
-        对应的分区文件 (date=YYYY-MM-DD/part.parquet), 内存与回测区间长度解耦,
+        对应分区内的 parquet 文件, 内存与回测区间长度解耦,
         只随触发日数量增长。
 
         缺失的日期分区直接跳过 (该日无分钟K数据)。
@@ -1325,13 +1325,13 @@ class KlineRepository:
         """
         if not symbols or not dates:
             return pl.DataFrame()
-        base = self._etf_minute_glob.rsplit("/", 2)[0] if asset_type == "etf" else self._minute_glob.rsplit("/", 2)[0]
+        dirname = "kline_etf_minute" if asset_type == "etf" else "kline_minute"
+        base = self.store.data_dir / dirname
         # 收集存在的分区文件路径, 避免对不存在的文件 scan 报错
         parts: list[str] = []
         for d in dates:
-            p = f"{base}/date={d.isoformat()}/part.parquet"
-            if Path(p).exists():
-                parts.append(p)
+            partition = base / f"date={d.isoformat()}"
+            parts.extend(str(path) for path in sorted(partition.glob("*.parquet")))
         if not parts:
             return pl.DataFrame()
         try:

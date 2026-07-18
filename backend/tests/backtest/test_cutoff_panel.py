@@ -1,6 +1,7 @@
 from datetime import date, datetime, timedelta
 
 import polars as pl
+import pytest
 
 from app.backtest.cutoff import cutoff_minute, rebuild_signal_panel
 from app.backtest.engine import MatcherConfig
@@ -79,11 +80,62 @@ def test_rebuild_ignores_bars_after_cutoff() -> None:
     assert row["volume"] == 100.0
 
 
+def test_rebuild_derives_partial_turnover_from_full_day_storage() -> None:
+    target = date(2026, 1, 31)
+    daily = _daily().drop("float_shares").with_columns(
+        pl.lit(1.0).alias("turnover_rate")
+    )
+    minute = pl.DataFrame(
+        {
+            "symbol": ["600000.SH"],
+            "datetime": [datetime(2026, 1, 31, 14, 35)],
+            "open": [10.0],
+            "high": [10.2],
+            "low": [9.9],
+            "close": [10.1],
+            "volume": [100.0],
+            "amount": [1010.0],
+        }
+    )
+
+    result = rebuild_signal_panel(
+        daily, RepoStub(minute), start=target, end=target,
+        cutoff_time="14:35", asset_type="stock",
+    )
+
+    row = result.panel.filter(pl.col("date") == target).row(0, named=True)
+    assert row["turnover_rate"] == pytest.approx(0.1)
+
+
 def test_rebuild_reports_missing_formal_dates() -> None:
     target = date(2026, 1, 31)
 
     result = rebuild_signal_panel(
         _daily(), RepoStub(pl.DataFrame()), start=target, end=target,
+        cutoff_time="14:35", asset_type="stock",
+    )
+
+    assert result.panel.is_empty()
+    assert result.missing == [{"symbol": "600000.SH", "date": "2026-01-31"}]
+
+
+def test_rebuild_requires_exact_cutoff_minute() -> None:
+    target = date(2026, 1, 31)
+    minute = pl.DataFrame(
+        {
+            "symbol": ["600000.SH"],
+            "datetime": [datetime(2026, 1, 31, 14, 30)],
+            "open": [10.0],
+            "high": [10.1],
+            "low": [9.9],
+            "close": [10.0],
+            "volume": [100.0],
+            "amount": [1000.0],
+        }
+    )
+
+    result = rebuild_signal_panel(
+        _daily(), RepoStub(minute), start=target, end=target,
         cutoff_time="14:35", asset_type="stock",
     )
 

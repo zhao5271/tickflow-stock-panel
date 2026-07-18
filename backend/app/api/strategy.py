@@ -55,6 +55,16 @@ def _safe(result_dict: dict) -> dict:
     return result_dict
 
 
+def _deep_safe(value):
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {key: _deep_safe(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_deep_safe(item) for item in value]
+    return value
+
+
 def _strategy_detail(s: StrategyDef, overrides: dict | None = None) -> dict:
     """策略详情（含用户覆盖）"""
     from app.services.screener import PRESET_STRATEGIES
@@ -209,7 +219,7 @@ def get_strategy(strategy_id: str, request: Request):
         asset_type: research.latest_validation(strategy_id, asset_type)
         for asset_type in detail["asset_types"]
     }
-    return detail
+    return _deep_safe(detail)
 
 
 @router.get("/{strategy_id}/validation")
@@ -230,7 +240,7 @@ def get_strategy_validation(
     from app.research.service import ResearchService
 
     research = ResearchService(_get_backtest_engine(request), engine, _data_dir(request))
-    return research.latest_validation(strategy_id, asset_type)
+    return _deep_safe(research.latest_validation(strategy_id, asset_type))
 
 
 @router.post("/{strategy_id}/promote")

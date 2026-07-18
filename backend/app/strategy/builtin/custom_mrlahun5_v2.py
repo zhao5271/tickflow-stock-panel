@@ -82,6 +82,21 @@ def filter_history(df: pl.DataFrame, params: dict) -> pl.DataFrame:
     max_high_pullback = float(params.get("max_high_pullback", 1.5)) / 100.0
     max_position_amount = float(params.get("max_position_amount", 0.0))
     lot_size = int(params.get("lot_size", 100))
+    if "float_shares" in df.columns:
+        float_market_cap = pl.col("close") * pl.col("float_shares")
+    elif {"volume", "turnover_rate"}.issubset(df.columns):
+        float_market_cap = (
+            pl.when(pl.col("turnover_rate") > 0)
+            .then(
+                pl.col("close")
+                * pl.col("volume")
+                * 10000.0
+                / pl.col("turnover_rate")
+            )
+            .otherwise(None)
+        )
+    else:
+        float_market_cap = pl.lit(None).cast(pl.Float64)
 
     hist = (
         df.sort(["symbol", "date"])
@@ -91,7 +106,7 @@ def filter_history(df: pl.DataFrame, params: dict) -> pl.DataFrame:
                 pl.col("ma10").shift(1).over("symbol").alias("_prev_ma10"),
                 pl.col("ma20").shift(1).over("symbol").alias("_prev_ma20"),
                 pl.col("ma30").shift(1).over("symbol").alias("_prev_ma30"),
-                (pl.col("close") * pl.col("float_shares")).alias("_float_market_cap"),
+                float_market_cap.alias("_float_market_cap"),
                 ((pl.col("high") + pl.col("low") + pl.col("close")) / 3.0).alias("_cutoff_typical_price"),
                 (
                     pl.col("signal_limit_up")

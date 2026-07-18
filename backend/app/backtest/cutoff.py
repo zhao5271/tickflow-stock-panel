@@ -7,6 +7,7 @@ from datetime import date
 
 import polars as pl
 
+from app.backtest.overnight_v3 import build_overnight_v3_features
 from app.indicators.pipeline import compute_all
 
 
@@ -62,7 +63,23 @@ def rebuild_signal_panel(
                 + pl.col("datetime").dt.minute().cast(pl.Int32)
             ).alias("_minute_of_day"),
         ]
-    ).filter(pl.col("_minute_of_day") <= cutoff)
+    )
+    required_minutes = [cutoff]
+    if cutoff >= cutoff_minute("14:55"):
+        required_minutes.extend([cutoff_minute("09:35"), cutoff_minute("14:50")])
+    exact = (
+        minute.filter(pl.col("_minute_of_day").is_in(required_minutes))
+        .group_by(["symbol", "date"])
+        .agg(pl.col("_minute_of_day").n_unique().alias("_required_count"))
+        .filter(pl.col("_required_count") == len(set(required_minutes)))
+        .select("symbol", "date")
+    )
+    intraday_features = (
+        build_overnight_v3_features(minute)
+        if cutoff >= cutoff_minute("14:55")
+        else pl.DataFrame()
+    )
+    minute = minute.filter(pl.col("_minute_of_day") <= cutoff)
 
     partial = (
         minute.sort(["symbol", "datetime"])
@@ -79,7 +96,7 @@ def rebuild_signal_panel(
         )
     )
     coverage = keys.join(
-        partial.select("symbol", "date").with_columns(pl.lit(True).alias("_covered")),
+        exact.with_columns(pl.lit(True).alias("_covered")),
         on=["symbol", "date"],
         how="left",
     )
@@ -99,6 +116,12 @@ def rebuild_signal_panel(
         base = base.with_columns(pl.col("low").alias("raw_low"))
     if "raw_open" not in base.columns:
         base = base.with_columns(pl.col("open").alias("raw_open"))
+    if "_full_day_volume" not in base.columns:
+        base = base.with_columns(pl.col("volume").alias("_full_day_volume"))
+    if "_full_day_turnover_rate" not in base.columns and "turnover_rate" in base.columns:
+        base = base.with_columns(
+            pl.col("turnover_rate").alias("_full_day_turnover_rate")
+        )
 
     joined = base.join(partial, on=["symbol", "date"], how="left")
     in_formal = (pl.col("date") >= start) & (pl.col("date") <= end)
@@ -120,13 +143,43 @@ def rebuild_signal_panel(
         ]
     ).drop([column for column in joined.columns if column.startswith("_cut_")])
 
+    if "float_shares" not in joined.columns and {
+        "_full_day_volume", "_full_day_turnover_rate",
+    }.issubset(joined.columns):
+        joined = joined.with_columns(
+            pl.when(pl.col("_full_day_turnover_rate") > 0)
+            .then(
+                pl.col("_full_day_volume")
+                * 10000.0
+                / pl.col("_full_day_turnover_rate")
+            )
+            .otherwise(None)
+            .alias("float_shares")
+        )
     instrument_columns = [
         column
-        for column in ("symbol", "name", "limit_up", "limit_down")
+        for column in ("symbol", "name", "float_shares", "limit_up", "limit_down")
         if column in joined.columns
     ]
-    instruments = joined.select(instrument_columns).unique(subset=["symbol"])
-    return CutoffPanelResult(
-        panel=compute_all(joined.sort(["symbol", "date"]), instruments=instruments),
-        missing=[],
+    instruments = (
+        joined.sort(["symbol", "date"])
+        .select(instrument_columns)
+        .unique(subset=["symbol"], keep="last")
     )
+    # load_panel 已含完整日线指标和信号。固定截点必须从窄行情重新计算,
+    # 否则 change_pct、量比、换手率等列会保留收盘后值, 形成未来函数。
+    recompute_columns = [
+        column
+        for column in (
+            "symbol", "date", "open", "high", "low", "close", "volume", "amount",
+            "raw_open", "raw_high", "raw_low", "raw_close", "_full_day_volume",
+        )
+        if column in joined.columns
+    ]
+    rebuilt = compute_all(
+        joined.select(recompute_columns).sort(["symbol", "date"]),
+        instruments=instruments,
+    )
+    if not intraday_features.is_empty():
+        rebuilt = rebuilt.join(intraday_features, on=["symbol", "date"], how="left")
+    return CutoffPanelResult(panel=rebuilt, missing=[])

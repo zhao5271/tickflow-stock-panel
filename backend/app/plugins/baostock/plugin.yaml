@@ -1,0 +1,8 @@
+name: baostock
+display_name: "Baostock（长期 5 分钟研究数据）"
+runtime: python
+entry: app.plugins.baostock.provider:BaostockProvider
+check: app.plugins.baostock.provider:availability
+datasets: [minute]
+description: "使用 Baostock 匿名接口获取 A 股长期 5 分钟前复权 K 线，仅用于研究与回测。"
+install_hint: "安装 Python 依赖 baostock 后可用。"
