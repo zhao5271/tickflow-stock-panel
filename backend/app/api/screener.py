@@ -14,8 +14,8 @@ from typing import Any, Optional
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 
-from app.services.screener import PRESET_STRATEGIES, ScreenerService, strategy_supports_asset
 from app.services import strategy_cache
+from app.services.screener import PRESET_STRATEGIES, ScreenerService, strategy_supports_asset
 from app.strategy import config as strategy_config
 
 logger = logging.getLogger(__name__)
@@ -39,6 +39,7 @@ class PresetRequest(BaseModel):
     as_of: Optional[date] = None
     ext_columns: Optional[str] = None
     asset_type: str = "stock"
+    timeframe: str = "1d"
 
 
 def _safe(result_dict: dict) -> dict:
@@ -59,6 +60,22 @@ def _deep_safe(value: Any) -> Any:
     if isinstance(value, list):
         return [_deep_safe(item) for item in value]
     return value
+
+
+def _one_word_limit_expr(status_main: str, columns: list[str]) -> Any:
+    required = {"open", "high", "low", "close", "status"}
+    if not required.issubset(columns):
+        import polars as pl
+        return pl.lit(False)
+
+    import polars as pl
+    return (
+        (pl.col("status") == status_main)
+        & (pl.col("close") > 0)
+        & (pl.col("open") == pl.col("high"))
+        & (pl.col("high") == pl.col("low"))
+        & (pl.col("low") == pl.col("close"))
+    ).fill_null(False)
 
 
 _EXT_IDENT_RE = re.compile(r"^[A-Za-z0-9_]+$")
@@ -110,6 +127,7 @@ def _load_ext_value_maps(repo, ext_columns: Optional[str]) -> dict[str, dict[str
         return {}
 
     import polars as pl
+
     from app.api.ext_data import _read_ext_dataframe
     from app.services.ext_data import ExtConfigStore
 
@@ -224,20 +242,22 @@ def _update_cache_strategy(data_dir, as_of: str, strategy_id: str, safe_data: di
 def strategies(
     request: Request,
     asset_type: str = Query("stock", pattern="^(stock|etf)$"),
+    timeframe: str = "1d",
     status: str | None = Query(None, pattern="^(experimental|validated)$"),
 ):
-    """策略清单（内置 + 自定义 + AI）。按 asset_type 过滤：ETF 仅返回技术类内置策略。"""
+    """策略清单；唯一数据源为 StrategyEngine。"""
     data_dir = request.app.state.repo.store.data_dir
-    presets = []
-    seen_ids: set[str] = set()
     engine = getattr(request.app.state, "strategy_engine", None)
+    if engine is None:
+        raise HTTPException(status_code=503, detail="策略引擎未初始化")
+
     from app.api.backtest import _get_engine as _get_backtest_engine
     from app.research.service import ResearchService, strategy_identity
 
-    research = ResearchService(_get_backtest_engine(request), engine, data_dir) if engine else None
+    research = ResearchService(_get_backtest_engine(request), engine, data_dir)
 
     def _summary(strategy_id: str) -> dict:
-        if engine is None or not engine.has(strategy_id):
+        if not engine.has(strategy_id):
             return {
                 "validation_status": "experimental",
                 "stale": False,
@@ -248,56 +268,49 @@ def strategies(
         validation = research.latest_validation(strategy_id, asset_type)
         return {**identity, **validation}
 
-    # 内置策略
-    for k, v in PRESET_STRATEGIES.items():
-        if not strategy_supports_asset(v, asset_type):
+    presets = []
+    seen_ids: set[str] = set()
+    for meta in engine.list_strategies():
+        if asset_type not in meta.get("asset_types", ["stock"]):
             continue
-        overrides = strategy_config.load_override(data_dir, k)
-        name = (overrides.get("name") or v["name"]) if overrides else v["name"]
-        desc = (overrides.get("description") or v["description"]) if overrides else v["description"]
-        summary = _summary(k)
-        seen_ids.add(k)
+        if timeframe not in meta.get("timeframes", ["1d"]):
+            continue
+        sid = meta["id"]
+        seen_ids.add(sid)
+        summary = _summary(sid)
         if status is not None and summary["validation_status"] != status:
             continue
-        strategy_def = engine.get(k) if engine and engine.has(k) else None
+        overrides = strategy_config.load_override(data_dir, sid)
         presets.append({
-            "id": k,
-            "name": name,
-            "description": desc,
+            **meta,
+            "name": overrides.get("name") or meta["name"],
+            "description": overrides.get("description") or meta.get("description", ""),
+            "primary_signals": list(engine.get(sid).entry_signals),
+            **summary,
+        })
+
+    for sid, preset in PRESET_STRATEGIES.items():
+        if sid in seen_ids or not strategy_supports_asset(preset, asset_type):
+            continue
+        if timeframe not in preset.get("timeframes", ["1d"]):
+            continue
+        summary = _summary(sid)
+        if status is not None and summary["validation_status"] != status:
+            continue
+        overrides = strategy_config.load_override(data_dir, sid)
+        strategy_def = engine.get(sid) if engine.has(sid) else None
+        presets.append({
+            "id": sid,
+            "name": overrides.get("name") or preset["name"],
+            "description": overrides.get("description") or preset.get("description", ""),
             "source": "builtin",
-            "asset_types": v.get("asset_types", ["stock"]),
+            "asset_types": preset.get("asset_types", ["stock"]),
+            "timeframes": preset.get("timeframes", ["1d"]),
             "primary_signals": list(strategy_def.entry_signals) if strategy_def else [],
             **summary,
         })
 
-    # StrategyEngine 中未列入 PRESET_STRATEGIES 的策略；未标注资产类型时保守仅支持 stock。
-    if engine:
-        for meta in engine.list_strategies():
-            sid = meta["id"]
-            if sid not in seen_ids and asset_type in meta.get("asset_types", ["stock"]):
-                overrides = strategy_config.load_override(data_dir, sid)
-                name = (overrides.get("name") or meta["name"]) if overrides else meta["name"]
-                desc = (overrides.get("description") or meta.get("description", "")) if overrides else meta.get("description", "")
-                summary = _summary(sid)
-                if status is not None and summary["validation_status"] != status:
-                    continue
-                strategy_def = engine.get(sid)
-                presets.append({
-                    "id": sid,
-                    "name": name,
-                    "description": desc,
-                    "source": meta.get("source", "custom"),
-                    "asset_types": meta.get("asset_types", ["stock"]),
-                    "primary_signals": list(strategy_def.entry_signals),
-                    **summary,
-                })
-                seen_ids.add(sid)
-        # 暴露加载失败的策略,让前端可见(避免"策略静默消失"误判为正常)
-        load_errors = engine.load_errors()
-    else:
-        load_errors = []
-
-    return _deep_safe({"presets": presets, "load_errors": load_errors})
+    return _deep_safe({"presets": presets, "load_errors": engine.load_errors()})
 
 
 @router.post("/run")
@@ -332,39 +345,34 @@ def run_preset(req: PresetRequest, request: Request):
     data_dir = request.app.state.repo.store.data_dir
     ext_values = _load_ext_value_maps(repo, req.ext_columns)
     overrides = strategy_config.load_override(data_dir, req.strategy_id)
-    bf = overrides.get("basic_filter") if overrides else None
-    dl = overrides.get("display_limit") if overrides else None
-    if dl is None and overrides and "display_limit" in overrides:
-        dl = 0
-
-    # 内置策略
-    if req.strategy_id in PRESET_STRATEGIES:
-        try:
-            result = svc.run_preset(req.strategy_id, as_of=as_of, pool=req.pool, basic_filter=bf, display_limit=dl)
-        except ValueError as e:
-            raise HTTPException(status_code=404, detail=str(e)) from e
-        safe_data = _safe(asdict(result))
-        _update_cache_strategy(data_dir, str(as_of), req.strategy_id, safe_data)
-        return _result_with_ext(safe_data, ext_values)
-
-    # 自定义/AI 策略 — 通过 StrategyEngine 执行
     engine = getattr(request.app.state, "strategy_engine", None)
     if not engine:
         raise HTTPException(status_code=404, detail=f"策略引擎未初始化或策略 {req.strategy_id} 不存在")
 
     try:
-        result = engine.run(req.strategy_id, as_of, pool=req.pool, overrides=overrides or None)
+        if not engine.has(req.strategy_id):
+            raise ValueError(f"unknown strategy: {req.strategy_id}")
+        params = dict(overrides.get("params") or {})
+        context = svc.build_strategy_context(
+            engine,
+            as_of,
+            [req.strategy_id],
+            timeframe=req.timeframe,
+            params_map={req.strategy_id: params},
+            overrides_map={req.strategy_id: overrides or {}},
+        )
+        result = engine.run(
+            req.strategy_id,
+            context,
+            pool=req.pool,
+            params=params,
+            overrides=overrides or None,
+        )
     except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
+        status_code = 404 if "unknown strategy" in str(e) else 400
+        raise HTTPException(status_code=status_code, detail=str(e)) from e
 
-    data = asdict(result)
-
-    if dl is not None and dl > 0:
-        data["rows"] = data["rows"][:dl]
-        data["total"] = min(data["total"], dl)
-
-    # 单跑后更新缓存中该策略的结果（保持缓存最新）
-    safe_data = _safe(data)
+    safe_data = _safe(asdict(result))
     _update_cache_strategy(data_dir, str(as_of), req.strategy_id, safe_data)
 
     return _result_with_ext(safe_data, ext_values)
@@ -445,18 +453,19 @@ def market_snapshot(request: Request):
 
 @router.post("/run_all")
 def run_all(request: Request, body: Optional[dict] = None):
-    """批量运行指定策略,只返回每个策略的命中数。
-
-    优化: 从 enriched 读取一次目标日期数据, 所有策略共享。
-    body.strategy_ids: 只跑指定的策略 ID 列表, 为空则跑全部。
-    """
+    """批量运行指定策略；注册、路由和执行均由 StrategyEngine 负责。"""
     from datetime import date as date_type
 
     t_total = time.perf_counter()
 
     body = body or {}
     repo = request.app.state.repo
-    svc = ScreenerService(repo)
+    asset_type = str(body.get("asset_type") or "stock")
+    timeframe = str(body.get("timeframe") or "1d")
+    svc = ScreenerService(repo, asset_type=asset_type)
+    engine = getattr(request.app.state, "strategy_engine", None)
+    if engine is None:
+        raise HTTPException(status_code=503, detail="策略引擎未初始化")
 
     # 解析日期
     raw_date = body.get("as_of")
@@ -467,27 +476,21 @@ def run_all(request: Request, body: Optional[dict] = None):
     if not as_of:
         return {"as_of": None, "results": {}}
 
-    # 一次读取目标日期的全部数据
-    t0 = time.perf_counter()
-    precomputed = svc._load_enriched_for_date(as_of)
-    logger.info("run_all: _load_enriched_for_date took %.1fms", (time.perf_counter() - t0) * 1000)
-
-    results: dict[str, dict] = {}
     data_dir = request.app.state.repo.store.data_dir
 
-    # 收集需要运行的策略 ID (如果指定了 strategy_ids 则只跑这些)
     requested_ids = body.get("strategy_ids")
-    all_ids = list(PRESET_STRATEGIES.keys())
-    engine = getattr(request.app.state, "strategy_engine", None)
-    if engine:
-        for meta in engine.list_strategies():
-            sid = meta["id"]
-            if sid not in PRESET_STRATEGIES:
-                all_ids.append(sid)
-
     if requested_ids and isinstance(requested_ids, list):
-        id_set = set(requested_ids)
-        all_ids = [sid for sid in all_ids if sid in id_set]
+        all_ids = [str(sid) for sid in requested_ids]
+        unknown = [sid for sid in all_ids if not engine.has(sid)]
+        if unknown:
+            raise HTTPException(status_code=404, detail=f"unknown strategies: {unknown}")
+    else:
+        all_ids = [
+            meta["id"]
+            for meta in engine.list_strategies()
+            if asset_type in meta.get("asset_types", ["stock"])
+            and timeframe in meta.get("timeframes", ["1d"])
+        ]
 
     if not all_ids:
         return {"as_of": str(as_of), "results": {}}
@@ -497,45 +500,37 @@ def run_all(request: Request, body: Optional[dict] = None):
     all_overrides = strategy_config.list_overrides(data_dir)
     logger.info("run_all: list_overrides took %.1fms (%d overrides)", (time.perf_counter() - t0) * 1000, len(all_overrides))
 
-    # 历史策略: 只在需要时加载 (只加载 all_ids 中包含的 filter_history 策略)
-    t0 = time.perf_counter()
-    shared_history = None
-    id_set = set(all_ids)
-    if engine:
-        history_strats = [
-            (sid, s) for sid, s in engine._strategies.items()
-            if s.filter_history_fn and sid in id_set
-        ]
-        if history_strats:
-            max_lb = min(max(s.lookback_days for _, s in history_strats), 30)
-            shared_history = svc._load_enriched_history(as_of, max(1, max_lb))
-    else:
-        history_strats = []
-    logger.info("run_all: _load_enriched_history took %.1fms (history_strats=%d)", (time.perf_counter() - t0) * 1000, len(history_strats))
+    params_map = {
+        sid: dict((all_overrides.get(sid) or {}).get("params") or {})
+        for sid in all_ids
+    }
+    overrides_map = {sid: all_overrides.get(sid, {}) for sid in all_ids}
+    try:
+        context = svc.build_strategy_context(
+            engine,
+            as_of,
+            all_ids,
+            timeframe=timeframe,
+            params_map=params_map,
+            overrides_map=overrides_map,
+        )
+        engine_results = engine.run_all(
+            context,
+            params_map=params_map,
+            overrides_map=overrides_map,
+            strategy_ids=all_ids,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
 
-    for sid in all_ids:
-        try:
-            overrides = all_overrides.get(sid, {})
-            bf = overrides.get("basic_filter") if overrides else None
-            dl = overrides.get("display_limit") if overrides else None
-            if dl is None and overrides and "display_limit" in overrides:
-                dl = 0
-
-            if sid in PRESET_STRATEGIES:
-                r = svc.run_preset(sid, as_of=as_of, precomputed=precomputed, basic_filter=bf, display_limit=dl)
-            else:
-                r = engine.run(
-                    sid, as_of, overrides=overrides or None,
-                    precomputed=precomputed, precomputed_history=shared_history,
-                )
-                if dl is not None and dl > 0:
-                    r.rows = r.rows[:dl]
-                    r.total = min(r.total, dl)
-
-            safe_rows = _safe(asdict(r)).get("rows", [])
-            results[sid] = {"total": r.total, "as_of": str(as_of), "rows": safe_rows}
-        except (ValueError, Exception):
-            continue
+    results: dict[str, dict] = {}
+    for sid, result in engine_results.items():
+        safe_rows = _safe(asdict(result)).get("rows", [])
+        results[sid] = {
+            "total": result.total,
+            "as_of": str(as_of),
+            "rows": safe_rows,
+        }
 
     elapsed = (time.perf_counter() - t_total) * 1000
     logger.info("run_all: total took %.1fms (%d strategies)", elapsed, len(all_ids))
@@ -721,6 +716,8 @@ def limit_ladder(
             pl.lit(None).alias("sealed_vol"),
         )
 
+    df = df.with_columns(_one_word_limit_expr(status_main, df.columns).alias("is_one_word"))
+
     # 动态 JOIN 扩展数据
     ext_specs = _parse_ext_columns(ext_columns) if ext_columns else []
     ext_col_names: list[str] = []
@@ -758,7 +755,7 @@ def limit_ladder(
                         pass
 
     # 选择输出列
-    cols = ["symbol", "name", "close", "change_pct", "boards", "status", consec_col, "sealed_status", "sealed_vol"] + ext_col_names
+    cols = ["symbol", "name", "close", "change_pct", "boards", "status", consec_col, "sealed_status", "sealed_vol", "is_one_word"] + ext_col_names
     df = df.select([c for c in cols if c in df.columns])
     # 排序: boards 降序, status 按主状态→炸/翘→断/止
     status_order = pl.when(pl.col("status") == status_main).then(0)

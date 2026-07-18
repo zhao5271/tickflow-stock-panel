@@ -129,7 +129,8 @@ def test_macd_strategy_is_reported_unavailable_when_talib_cannot_load(monkeypatc
 
     assert not engine.has("macd_divergence_candle")
     assert any(
-        row["file"] == "macd_divergence_candle.py" and "TA-Lib==0.7.0" in row["error"]
+        Path(row["file"]).name == "macd_divergence_candle.py"
+        and "TA-Lib==0.7.0" in row["error"]
         for row in engine.load_errors()
     )
 
