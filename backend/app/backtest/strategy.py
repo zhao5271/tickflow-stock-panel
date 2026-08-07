@@ -13,6 +13,7 @@ import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, timedelta
+from pathlib import Path
 from typing import Literal
 
 import numpy as np
@@ -40,6 +41,7 @@ from app.indicators.pipeline import (
     LIMIT_SIGNAL_OUTPUTS,
     get_signal_dependencies,
 )
+from app.research.historical_universe import HistoricalUniverseError, HistoricalUniverseStore
 from app.strategy.engine import StrategyDataContext, StrategyDef, StrategyEngine
 from app.strategy.scoring import scoring_dependencies, scoring_value_expr
 
@@ -478,6 +480,8 @@ class StrategyBacktestConfig:
     signal_cutoff_time: str | None = None
     entry_cutoff_time: str | None = None
     exit_cutoff_time: str | None = None
+    eligibility_data_dir: str | None = None
+    eligibility_dataset_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.entry_fill is None:
@@ -494,6 +498,8 @@ class StrategyBacktestConfig:
         ):
             if value:
                 cutoff_minute(value)
+        if bool(self.eligibility_data_dir) != bool(self.eligibility_dataset_id):
+            raise ValueError("资格数据目录与数据集 ID 必须同时提供")
 
 
 @dataclass
@@ -610,8 +616,30 @@ class StrategyBacktestService:
             config.asset_type,
             config.holding_days,
             config.minute_fill,
+            config.eligibility_data_dir,
+            config.eligibility_dataset_id,
             json.dumps(config.overrides or {}, sort_keys=True, ensure_ascii=False, default=str),
         )
+
+    @staticmethod
+    def _all_a_entry_mask(
+        panel: pl.DataFrame,
+        config: StrategyBacktestConfig,
+    ) -> pl.Series:
+        if config.eligibility_data_dir is None:
+            return pl.Series("_all_a_eligible", [True] * len(panel), dtype=pl.Boolean)
+        if panel.is_empty():
+            return pl.Series("_all_a_eligible", [], dtype=pl.Boolean)
+        snapshot = HistoricalUniverseStore(Path(config.eligibility_data_dir)).load_all_a(
+            str(config.eligibility_dataset_id),
+            config.start,
+            config.end,
+        )
+        dates = panel.filter(
+            (pl.col("date") >= config.start) & (pl.col("date") <= config.end)
+        ).get_column("date").unique().to_list()
+        snapshot.assert_complete(sorted(dates))
+        return snapshot.membership_mask(panel)
 
     def prepare_matrix_optimization(
         self,
@@ -810,6 +838,8 @@ class StrategyBacktestService:
             )
         except ValueError as e:
             return _err(str(e))
+        if config.eligibility_data_dir is not None and s.execution_backend == "matrix_native":
+            return _err("全 A 点时资格数据暂不支持矩阵策略")
 
         params = self._normalize_params(config.params or {}, s)
         overrides = config.overrides or {}
@@ -1143,7 +1173,11 @@ class StrategyBacktestService:
                         return _err(f"基础过滤计算失败: {e}")
 
             candidate_filter_mask = self._build_candidate_filter_mask(panel, s, params)
-            candidate_mask = basic_mask & candidate_filter_mask
+            try:
+                eligibility_mask = self._all_a_entry_mask(panel, config)
+            except HistoricalUniverseError as exc:
+                return _err(f"insufficient_data: {exc}")
+            candidate_mask = basic_mask & candidate_filter_mask & eligibility_mask
             panel = self._apply_score(panel, s, overrides, universe_mask=candidate_mask)
             formal_candidate_mask = candidate_mask & formal_range
             entry_mask = self._build_entry_mask_from_candidate(panel, candidate_mask, s, entry_signals)
@@ -1803,6 +1837,7 @@ class StrategyBacktestService:
             "holding_days": c.holding_days,
             "asset_type": c.asset_type,
             "minute_fill": c.minute_fill,
+            "eligibility_dataset_id": c.eligibility_dataset_id,
         }
 
     @staticmethod

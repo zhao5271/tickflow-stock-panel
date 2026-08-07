@@ -122,13 +122,20 @@ class ResearchService:
             if resolved.snapshot is None:
                 raise ResearchError("EXPERIMENT_INVALID", "该策略必须使用 historical_index 资产池")
             return self._run_fibonacci_research(plan, strategy, resolved)
-        if resolved.snapshot is not None:
+        if plan.universe.type == "historical_index":
             raise ResearchError(
                 "EXPERIMENT_INVALID",
                 "点时指数资产池只能用于价格结构黄金分割专用研究",
             )
         standard_kwargs = self._backtest_kwargs(plan, "standard")
         personal_kwargs = self._backtest_kwargs(plan, "personal")
+        if plan.universe.type == "historical_all_a":
+            eligibility = {
+                "eligibility_data_dir": str(self.data_dir),
+                "eligibility_dataset_id": plan.universe.dataset_id,
+            }
+            standard_kwargs.update(eligibility)
+            personal_kwargs.update(eligibility)
         training_end = plan.period.final_holdout_start - timedelta(days=1)
         if training_end <= plan.period.start:
             raise ResearchError("EXPERIMENT_INVALID", "最终保留区间之前没有可用训练区间")
@@ -428,12 +435,20 @@ class ResearchService:
         if plan.universe.type == "symbols":
             return ResolvedUniverse(symbols=plan.universe.symbols, snapshot=None)
         try:
-            snapshot = HistoricalUniverseStore(self.data_dir).load(
-                plan.universe.dataset_id,
-                plan.universe.index_code,
-                plan.period.start,
-                plan.period.end,
-            )
+            store = HistoricalUniverseStore(self.data_dir)
+            if plan.universe.type == "historical_all_a":
+                snapshot = store.load_all_a(
+                    plan.universe.dataset_id,
+                    plan.period.start,
+                    plan.period.end,
+                )
+            else:
+                snapshot = store.load(
+                    plan.universe.dataset_id,
+                    plan.universe.index_code,
+                    plan.period.start,
+                    plan.period.end,
+                )
         except HistoricalUniverseError as exc:
             raise ResearchError("INSUFFICIENT_DATA", str(exc)) from exc
         return ResolvedUniverse(symbols=snapshot.symbols(), snapshot=snapshot)

@@ -95,6 +95,15 @@ def _historical_plan() -> dict:
     return plan
 
 
+def _all_a_plan() -> dict:
+    plan = _plan()
+    plan["strategy_id"] = "quality_upstream_pullback"
+    plan["asset_type"] = "stock"
+    plan["execution"]["stamp_tax_pct"] = 0.0005
+    plan["universe"] = {"type": "historical_all_a", "dataset_id": "all-a-pit-v1"}
+    return plan
+
+
 def _fold(index: int, objective: float, trades: int = 10) -> dict:
     return {
         "index": index,
@@ -144,6 +153,26 @@ def test_experiment_plan_accepts_historical_index_universe():
     assert parsed.universe.index_code == "000300.SH"
 
 
+def test_experiment_plan_accepts_historical_all_a_universe():
+    plan = _plan()
+    plan["asset_type"] = "stock"
+    plan["execution"]["stamp_tax_pct"] = 0.0005
+    plan["universe"] = {"type": "historical_all_a", "dataset_id": "all-a-pit-v1"}
+
+    parsed = ExperimentPlan.model_validate(plan)
+
+    assert parsed.universe.type == "historical_all_a"
+    assert parsed.universe.dataset_id == "all-a-pit-v1"
+
+
+def test_historical_all_a_universe_requires_stock_asset_type():
+    plan = _plan()
+    plan["universe"] = {"type": "historical_all_a", "dataset_id": "all-a-pit-v1"}
+
+    with pytest.raises(ValidationError, match="historical_all_a 资产池要求 asset_type=stock"):
+        ExperimentPlan.model_validate(plan)
+
+
 def test_historical_index_universe_requires_stock_asset_type():
     plan = _historical_plan()
     plan["asset_type"] = "etf"
@@ -166,6 +195,16 @@ def test_service_returns_insufficient_data_when_membership_dataset_is_absent(tmp
 
     with pytest.raises(ResearchError) as caught:
         service.run_walkforward(_historical_plan())
+
+    assert caught.value.code == "INSUFFICIENT_DATA"
+    assert service.store.list() == []
+
+
+def test_service_returns_insufficient_data_when_all_a_dataset_is_absent(tmp_path):
+    service = ResearchService(object(), object(), tmp_path)
+
+    with pytest.raises(ResearchError) as caught:
+        service.run_walkforward(_all_a_plan())
 
     assert caught.value.code == "INSUFFICIENT_DATA"
     assert service.store.list() == []

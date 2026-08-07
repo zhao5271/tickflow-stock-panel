@@ -38,8 +38,15 @@ class HistoricalIndexUniversePlan(BaseModel):
     dataset_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
 
+class HistoricalAllAUniversePlan(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["historical_all_a"]
+    dataset_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+
 UniversePlan = Annotated[
-    SymbolsUniversePlan | HistoricalIndexUniversePlan,
+    SymbolsUniversePlan | HistoricalIndexUniversePlan | HistoricalAllAUniversePlan,
     Field(discriminator="type"),
 ]
 
@@ -149,8 +156,8 @@ class ExperimentPlan(BaseModel):
             raise ValueError("entry_fill 与 exit_fill 必须使用相同撮合口径")
         if self.asset_type == "etf" and self.execution.stamp_tax_pct != 0:
             raise ValueError("境内股票 ETF 的 stamp_tax_pct 必须为 0")
-        if self.universe.type == "historical_index" and self.asset_type != "stock":
-            raise ValueError("historical_index 资产池要求 asset_type=stock")
+        if self.universe.type in {"historical_index", "historical_all_a"} and self.asset_type != "stock":
+            raise ValueError(f"{self.universe.type} 资产池要求 asset_type=stock")
         if (
             self.objective.benchmark == "structure_pullback_same_exit"
             and self.strategy_id != "fibonacci_structure_pullback"
