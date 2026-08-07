@@ -55,7 +55,43 @@ def _historical_plan() -> dict:
         "index_code": "000300.SH",
         "dataset_id": "csi300-point-in-time-v1",
     }
+    plan["period"] = {
+        "start": "2015-01-01",
+        "end": "2025-12-31",
+        "final_holdout_start": "2025-01-01",
+    }
+    plan["walkforward"] = {
+        "train_days": 1008,
+        "test_days": 252,
+        "step_days": 252,
+        "minimum_valid_folds": 3,
+        "minimum_oos_trades": 30,
+    }
     plan["objective"]["benchmark"] = "structure_pullback_same_exit"
+    plan["objective"]["primary"] = "relative_net_expectancy"
+    plan["parameter_grid"] = {
+        "entry_variant": ["fib_0.5", "fib_0.705", "fib_0.79", "structure_baseline"],
+        "exit_rule": ["structure_2r", "atr_trailing"],
+    }
+    profile = {
+        "initial_capital": 1_000_000,
+        "max_positions": 10,
+        "max_exposure_pct": 1.0,
+        "position_sizing": "equal",
+        "minimum_commission_amount": 5,
+        "lot_size": 100,
+    }
+    plan["profiles"] = {"standard": dict(profile), "personal": dict(profile)}
+    plan["execution"]["holding_days"] = 60
+    plan["execution"]["stamp_tax_pct"] = 0.0005
+    plan["params"] = {
+        "fractal_left": 3,
+        "fractal_right": 3,
+        "atr_period": 14,
+        "structure_reward_r": 2.0,
+        "atr_stop_multiple": 2.0,
+        "atr_trailing_multiple": 3.0,
+    }
     return plan
 
 
@@ -114,6 +150,14 @@ def test_historical_index_universe_requires_stock_asset_type():
     plan["execution"]["stamp_tax_pct"] = 0
 
     with pytest.raises(ValidationError, match="asset_type=stock"):
+        ExperimentPlan.model_validate(plan)
+
+
+def test_fibonacci_plan_rejects_deviation_from_frozen_parameters():
+    plan = _historical_plan()
+    plan["execution"]["slippage_bps"] = 10
+
+    with pytest.raises(ValidationError, match="冻结实验参数"):
         ExperimentPlan.model_validate(plan)
 
 

@@ -158,6 +158,8 @@ class ExperimentPlan(BaseModel):
             raise ValueError(
                 "structure_pullback_same_exit 仅支持 fibonacci_structure_pullback"
             )
+        if self.strategy_id == "fibonacci_structure_pullback":
+            self._validate_fibonacci_frozen_plan()
         cutoffs = (
             self.execution.signal_cutoff_time,
             self.execution.entry_cutoff_time,
@@ -170,6 +172,55 @@ class ExperimentPlan(BaseModel):
             if value:
                 cutoff_minute(value)
         return self
+
+    def _validate_fibonacci_frozen_plan(self) -> None:
+        expected_params = {
+            "fractal_left": 3,
+            "fractal_right": 3,
+            "atr_period": 14,
+            "structure_reward_r": 2.0,
+            "atr_stop_multiple": 2.0,
+            "atr_trailing_multiple": 3.0,
+        }
+        expected_grid = {
+            "entry_variant": ["fib_0.5", "fib_0.705", "fib_0.79", "structure_baseline"],
+            "exit_rule": ["structure_2r", "atr_trailing"],
+        }
+        if (
+            self.universe.type != "historical_index"
+            or self.period.start != date(2015, 1, 1)
+            or self.period.end != date(2025, 12, 31)
+            or self.period.final_holdout_start != date(2025, 1, 1)
+            or self.walkforward.model_dump() != {
+                "train_days": 1008,
+                "test_days": 252,
+                "step_days": 252,
+                "minimum_valid_folds": 3,
+                "minimum_oos_trades": 30,
+            }
+            or self.objective.primary != "relative_net_expectancy"
+            or self.objective.benchmark != "structure_pullback_same_exit"
+            or self.parameter_grid != expected_grid
+            or self.params != expected_params
+            or self.execution.commission_pct != 0.0003
+            or self.execution.stamp_tax_pct != 0.0005
+            or self.execution.slippage_bps != 5
+            or self.execution.holding_days != 60
+            or self.execution.entry_fill != "open_t+1"
+            or self.execution.exit_fill != "open_t+1"
+            or self.max_workers != 4
+        ):
+            raise ValueError("fibonacci_structure_pullback 仅接受冻结实验参数")
+        for profile in (self.profiles.standard, self.profiles.personal):
+            if (
+                profile.initial_capital != 1_000_000
+                or profile.max_positions != 10
+                or profile.max_exposure_pct != 1.0
+                or profile.position_sizing != "equal"
+                or profile.minimum_commission_amount != 5
+                or profile.lot_size != 100
+            ):
+                raise ValueError("fibonacci_structure_pullback 仅接受冻结资金与持仓参数")
 
     def canonical(self) -> dict[str, Any]:
         return self.model_dump(mode="json", exclude_none=False)
