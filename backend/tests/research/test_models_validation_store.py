@@ -46,6 +46,19 @@ def _plan() -> dict:
     }
 
 
+def _historical_plan() -> dict:
+    plan = _plan()
+    plan["strategy_id"] = "fibonacci_structure_pullback"
+    plan["asset_type"] = "stock"
+    plan["universe"] = {
+        "type": "historical_index",
+        "index_code": "000300.SH",
+        "dataset_id": "csi300-point-in-time-v1",
+    }
+    plan["objective"]["benchmark"] = "structure_pullback_same_exit"
+    return plan
+
+
 def _fold(index: int, objective: float, trades: int = 10) -> dict:
     return {
         "index": index,
@@ -86,6 +99,31 @@ def test_experiment_plan_accepts_explicit_five_hundred_thousand_capital():
     plan["profiles"]["personal"]["initial_capital"] = 500_000
     parsed = ExperimentPlan.model_validate(plan)
     assert parsed.profiles.personal.initial_capital == 500_000
+
+
+def test_experiment_plan_accepts_historical_index_universe():
+    parsed = ExperimentPlan.model_validate(_historical_plan())
+
+    assert parsed.universe.type == "historical_index"
+    assert parsed.universe.index_code == "000300.SH"
+
+
+def test_historical_index_universe_requires_stock_asset_type():
+    plan = _historical_plan()
+    plan["asset_type"] = "etf"
+    plan["execution"]["stamp_tax_pct"] = 0
+
+    with pytest.raises(ValidationError, match="asset_type=stock"):
+        ExperimentPlan.model_validate(plan)
+
+
+def test_service_returns_insufficient_data_when_membership_dataset_is_absent(tmp_path):
+    service = ResearchService(object(), object(), tmp_path)
+
+    with pytest.raises(ResearchError) as caught:
+        service.run_walkforward(_historical_plan())
+
+    assert caught.value.code == "INSUFFICIENT_DATA"
 
 
 def test_etf_plan_rejects_stamp_tax_and_normalizes_symbols():

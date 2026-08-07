@@ -6,7 +6,7 @@ import json
 import uuid
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -15,6 +15,11 @@ import polars as pl
 
 from app.backtest.strategy import StrategyBacktestConfig, StrategyBacktestService
 from app.backtest.walkforward import WalkForwardConfig, WalkForwardService
+from app.research.historical_universe import (
+    HistoricalUniverseError,
+    HistoricalUniverseSnapshot,
+    HistoricalUniverseStore,
+)
 from app.research.models import ExperimentPlan
 from app.research.store import ResearchStore
 from app.research.validation import evaluate_research
@@ -29,6 +34,12 @@ class ResearchError(ValueError):
         super().__init__(message)
         self.code = code
         self.message = message
+
+
+@dataclass(frozen=True)
+class ResolvedUniverse:
+    symbols: list[str]
+    snapshot: HistoricalUniverseSnapshot | None
 
 
 def _canonical_hash(value: Any) -> str:
@@ -87,7 +98,8 @@ class ResearchService:
     def __init__(self, engine, strategy_engine, data_dir: Path) -> None:
         self.engine = engine
         self.strategy_engine = strategy_engine
-        self.store = ResearchStore(data_dir)
+        self.data_dir = Path(data_dir)
+        self.store = ResearchStore(self.data_dir)
 
     def run_walkforward(
         self,
@@ -101,6 +113,12 @@ class ResearchService:
         except Exception as exc:
             raise ResearchError("EXPERIMENT_INVALID", str(exc)) from exc
 
+        resolved = self._resolve_universe(plan)
+        if resolved.snapshot is not None:
+            raise ResearchError(
+                "EXPERIMENT_INVALID",
+                "点时指数资产池只能用于价格结构黄金分割专用研究",
+            )
         strategy = self._strategy(plan.strategy_id)
         self._ensure_asset_support(plan, strategy)
         standard_kwargs = self._backtest_kwargs(plan, "standard")
@@ -326,11 +344,17 @@ class ResearchService:
         if (summary.get("personal_feasibility") or {}).get("result") != "feasible":
             raise ResearchError("PROMOTION_NOT_ALLOWED", "当前个人资金口径不可执行")
 
-    def fingerprints(self, plan: ExperimentPlan, strategy=None) -> dict[str, str]:
+    def fingerprints(
+        self,
+        plan: ExperimentPlan,
+        strategy=None,
+        resolved: ResolvedUniverse | None = None,
+    ) -> dict[str, str]:
         strategy = strategy or self._strategy(plan.strategy_id)
+        resolved = resolved or self._resolve_universe(plan)
         identity = strategy_identity(strategy)
-        data_fingerprint = self._data_fingerprint(plan)
-        snapshot = self._asset_snapshot(plan)
+        data_fingerprint = self._data_fingerprint(plan, resolved.symbols)
+        snapshot = self._asset_snapshot(plan, resolved)
         return {
             **identity,
             "data": data_fingerprint,
@@ -343,6 +367,20 @@ class ResearchService:
                 }
             ),
         }
+
+    def _resolve_universe(self, plan: ExperimentPlan) -> ResolvedUniverse:
+        if plan.universe.type == "symbols":
+            return ResolvedUniverse(symbols=plan.universe.symbols, snapshot=None)
+        try:
+            snapshot = HistoricalUniverseStore(self.data_dir).load(
+                plan.universe.dataset_id,
+                plan.universe.index_code,
+                plan.period.start,
+                plan.period.end,
+            )
+        except HistoricalUniverseError as exc:
+            raise ResearchError("INSUFFICIENT_DATA", str(exc)) from exc
+        return ResolvedUniverse(symbols=snapshot.symbols(), snapshot=snapshot)
 
     def _strategy(self, strategy_id: str):
         try:
@@ -501,7 +539,20 @@ class ResearchService:
         selected = min(counts, key=lambda value: (-counts[value], value))
         return {**base, **json.loads(selected)}
 
-    def _asset_snapshot(self, plan: ExperimentPlan) -> dict[str, Any]:
+    def _asset_snapshot(
+        self,
+        plan: ExperimentPlan,
+        resolved: ResolvedUniverse | None = None,
+    ) -> dict[str, Any]:
+        if resolved is not None and resolved.snapshot is not None:
+            snapshot = resolved.snapshot
+            return {
+                "dataset_id": snapshot.dataset_id,
+                "index_code": snapshot.index_code,
+                "membership_fingerprint": snapshot.fingerprint(),
+                "effective_start": str(plan.period.start),
+                "effective_end": str(plan.period.end),
+            }
         instruments = self.engine.repo.get_instruments_asset(plan.asset_type)
         rows: list[dict[str, Any]] = []
         if not instruments.is_empty() and "symbol" in instruments.columns:
@@ -519,9 +570,10 @@ class ResearchService:
             "symbols": sorted(rows, key=lambda row: str(row.get("symbol"))),
         }
 
-    def _data_fingerprint(self, plan: ExperimentPlan) -> str:
+    def _data_fingerprint(self, plan: ExperimentPlan, symbols: list[str] | None = None) -> str:
+        symbols = symbols or plan.universe.symbols
         panel = self.engine.load_panel(
-            plan.universe.symbols,
+            symbols,
             plan.period.start,
             plan.period.end,
             columns=["symbol", "date", "open", "high", "low", "close", "volume", "amount"],

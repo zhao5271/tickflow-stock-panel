@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 from datetime import date
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
-class UniversePlan(BaseModel):
+class SymbolsUniversePlan(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     type: Literal["symbols"] = "symbols"
@@ -28,6 +28,20 @@ class UniversePlan(BaseModel):
             if symbol not in normalized:
                 normalized.append(symbol)
         return normalized
+
+
+class HistoricalIndexUniversePlan(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["historical_index"]
+    index_code: Literal["000300.SH"]
+    dataset_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+
+UniversePlan = Annotated[
+    SymbolsUniversePlan | HistoricalIndexUniversePlan,
+    Field(discriminator="type"),
+]
 
 
 class PeriodPlan(BaseModel):
@@ -60,7 +74,11 @@ class ObjectivePlan(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     primary: str = Field(min_length=1)
-    benchmark: Literal["same_asset_buy_and_hold", "frozen_universe_equal_weight"]
+    benchmark: Literal[
+        "same_asset_buy_and_hold",
+        "frozen_universe_equal_weight",
+        "structure_pullback_same_exit",
+    ]
     defensive_drawdown_objective: bool = False
 
 
@@ -131,6 +149,15 @@ class ExperimentPlan(BaseModel):
             raise ValueError("entry_fill 与 exit_fill 必须使用相同撮合口径")
         if self.asset_type == "etf" and self.execution.stamp_tax_pct != 0:
             raise ValueError("境内股票 ETF 的 stamp_tax_pct 必须为 0")
+        if self.universe.type == "historical_index" and self.asset_type != "stock":
+            raise ValueError("historical_index 资产池要求 asset_type=stock")
+        if (
+            self.objective.benchmark == "structure_pullback_same_exit"
+            and self.strategy_id != "fibonacci_structure_pullback"
+        ):
+            raise ValueError(
+                "structure_pullback_same_exit 仅支持 fibonacci_structure_pullback"
+            )
         cutoffs = (
             self.execution.signal_cutoff_time,
             self.execution.entry_cutoff_time,
