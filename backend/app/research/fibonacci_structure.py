@@ -1,8 +1,14 @@
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from datetime import date
+from math import floor
+from typing import Literal
 
 import polars as pl
+
+from app.backtest.engine import MatcherConfig
 
 
 ENTRY_VARIANTS = ("fib_0.5", "fib_0.705", "fib_0.79", "structure_baseline")
@@ -21,6 +27,268 @@ CANDIDATE_COLUMNS = {
     "atr_14": pl.Float64,
     "industry_code": pl.Utf8,
 }
+
+
+@dataclass
+class FibonacciTrade:
+    symbol: str
+    industry_code: str
+    entry_date: date
+    exit_date: date
+    entry_price: float
+    exit_price: float
+    shares: int
+    exit_reason: str
+    exit_signal_date: date
+    blocked_exit_days: int
+    risk_r: float
+    target_price: float
+    initial_stop: float
+    duration: int
+    mae_pct: float
+    mfe_pct: float
+    net_pnl: float
+
+
+@dataclass
+class CombinationResult:
+    trades: list[FibonacciTrade]
+    equity_curve: list[dict]
+    costs: dict[str, float]
+    execution: dict[str, int]
+    industry_contribution: list[dict]
+
+
+@dataclass
+class OpenPosition:
+    symbol: str
+    industry_code: str
+    entry_date: date
+    entry_price: float
+    shares: int
+    swing_low: float
+    entry_atr: float
+    highest_close: float
+    risk_r: float
+    target_price: float
+    initial_stop: float
+    entry_cost: float
+    holding_days: int = 0
+    pending_exit_reason: str | None = None
+    exit_signal_date: date | None = None
+    blocked_exit_days: int = 0
+    mae_pct: float = 0.0
+    mfe_pct: float = 0.0
+
+
+def close_exit_reason(
+    position: OpenPosition,
+    close: float,
+    atr: float,
+    rule: str,
+) -> str | None:
+    if rule == "structure_2r":
+        if close < position.swing_low:
+            return "structure_stop"
+        if close >= position.target_price:
+            return "take_profit_2r"
+        return None
+    trailing_line = position.highest_close - 3.0 * atr
+    if close < position.initial_stop:
+        return "atr_initial_stop"
+    if close < trailing_line:
+        return "atr_trailing"
+    return None
+
+
+def simulate_combination(
+    panel: pl.DataFrame,
+    candidates: pl.DataFrame,
+    config: MatcherConfig,
+    exit_rule: Literal["structure_2r", "atr_trailing"],
+) -> CombinationResult:
+    if exit_rule not in EXIT_RULES:
+        raise ValueError("不支持的退出规则")
+    required = {"symbol", "date", "open", "high", "low", "close", "volume", "atr_14"}
+    if not required.issubset(panel.columns):
+        missing = ", ".join(sorted(required - set(panel.columns)))
+        raise ValueError(f"专用撮合行情缺少字段: {missing}")
+    if candidates.is_empty():
+        return CombinationResult([], [], {}, _execution_counts(), [])
+
+    bars = panel.sort(["date", "symbol"])
+    by_key = {(row["symbol"], row["date"]): row for row in bars.iter_rows(named=True)}
+    next_date: dict[tuple[str, date], date] = {}
+    for symbol_frame in bars.sort(["symbol", "date"]).partition_by("symbol", maintain_order=True):
+        symbol_rows = list(symbol_frame.iter_rows(named=True))
+        for current, following in zip(symbol_rows, symbol_rows[1:]):
+            next_date[(current["symbol"], current["date"])] = following["date"]
+
+    scheduled_entries: dict[date, list[dict]] = defaultdict(list)
+    for candidate in candidates.iter_rows(named=True):
+        following = next_date.get((candidate["symbol"], candidate["signal_date"]))
+        if following is not None:
+            scheduled_entries[following].append(candidate)
+
+    positions: dict[str, OpenPosition] = {}
+    trades: list[FibonacciTrade] = []
+    costs: Counter[str] = Counter()
+    execution = _execution_counts()
+    cash = float(config.initial_capital)
+    equity_curve: list[dict] = []
+    dates = bars.get_column("date").unique().sort().to_list()
+    bars_by_date: dict[date, list[dict]] = defaultdict(list)
+    for row in bars.iter_rows(named=True):
+        bars_by_date[row["date"]].append(row)
+
+    for trading_date in dates:
+        day_rows = {row["symbol"]: row for row in bars_by_date[trading_date]}
+        for symbol, position in list(positions.items()):
+            row = day_rows.get(symbol)
+            if row is None:
+                continue
+            if position.pending_exit_reason is None or position.entry_date == trading_date:
+                continue
+            if not _can_trade(row, "sell"):
+                execution[_blocked_reason(row, "sell")] += 1
+                position.blocked_exit_days += 1
+                continue
+            exit_price = float(row["open"])
+            sell_value = exit_price * position.shares
+            sell_costs = config.leg_costs(sell_value, "sell")
+            costs.update(sell_costs)
+            cash += sell_value - sell_costs["total"]
+            gross_pnl = (exit_price - position.entry_price) * position.shares
+            net_pnl = gross_pnl - position.entry_cost - sell_costs["total"]
+            trades.append(
+                FibonacciTrade(
+                    symbol=symbol,
+                    industry_code=position.industry_code,
+                    entry_date=position.entry_date,
+                    exit_date=trading_date,
+                    entry_price=position.entry_price,
+                    exit_price=exit_price,
+                    shares=position.shares,
+                    exit_reason=position.pending_exit_reason,
+                    exit_signal_date=position.exit_signal_date or trading_date,
+                    blocked_exit_days=position.blocked_exit_days,
+                    risk_r=position.risk_r,
+                    target_price=position.target_price,
+                    initial_stop=position.initial_stop,
+                    duration=position.holding_days + 1,
+                    mae_pct=position.mae_pct,
+                    mfe_pct=position.mfe_pct,
+                    net_pnl=net_pnl,
+                )
+            )
+            del positions[symbol]
+
+        for candidate in scheduled_entries.get(trading_date, []):
+            symbol = candidate["symbol"]
+            row = day_rows.get(symbol)
+            if row is None or symbol in positions:
+                continue
+            if not _can_trade(row, "buy"):
+                execution[_blocked_reason(row, "buy")] += 1
+                continue
+            slots = max(config.max_positions - len(positions), 1)
+            price = float(row["open"])
+            shares = floor((cash / slots) / price / config.lot_size) * config.lot_size
+            while shares > 0:
+                buy_costs = config.leg_costs(price * shares, "buy")
+                if price * shares + buy_costs["total"] <= cash:
+                    break
+                shares -= config.lot_size
+            if shares <= 0:
+                execution["buy_cash"] += 1
+                continue
+            buy_value = price * shares
+            costs.update(buy_costs)
+            cash -= buy_value + buy_costs["total"]
+            risk_r = price - float(candidate["swing_low"])
+            if risk_r <= 0:
+                execution["buy_invalid_risk"] += 1
+                cash += buy_value + buy_costs["total"]
+                continue
+            positions[symbol] = OpenPosition(
+                symbol=symbol,
+                industry_code=str(candidate["industry_code"]),
+                entry_date=trading_date,
+                entry_price=price,
+                shares=shares,
+                swing_low=float(candidate["swing_low"]),
+                entry_atr=float(candidate["atr_14"]),
+                highest_close=max(price, float(row["close"])),
+                risk_r=risk_r,
+                target_price=price + 2.0 * risk_r,
+                initial_stop=price - 2.0 * float(candidate["atr_14"]),
+                entry_cost=buy_costs["total"],
+            )
+
+        market_value = 0.0
+        for symbol, position in positions.items():
+            row = day_rows.get(symbol)
+            if row is None:
+                continue
+            close = float(row["close"])
+            position.mae_pct = min(position.mae_pct, float(row["low"]) / position.entry_price - 1)
+            position.mfe_pct = max(position.mfe_pct, float(row["high"]) / position.entry_price - 1)
+            if position.entry_date != trading_date:
+                position.holding_days += 1
+                position.highest_close = max(position.highest_close, close)
+                reason = close_exit_reason(position, close, float(row["atr_14"]), exit_rule)
+                if reason is None and position.holding_days >= 60:
+                    reason = "max_hold"
+                if reason is not None:
+                    position.pending_exit_reason = reason
+                    position.exit_signal_date = trading_date
+            market_value += close * position.shares
+        equity_curve.append({"date": trading_date, "equity": cash + market_value})
+
+    contribution: Counter[str] = Counter()
+    for trade in trades:
+        contribution[trade.industry_code] += trade.net_pnl
+    return CombinationResult(
+        trades=trades,
+        equity_curve=equity_curve,
+        costs=dict(costs),
+        execution=execution,
+        industry_contribution=[
+            {"industry_code": industry, "net_pnl": value}
+            for industry, value in sorted(contribution.items())
+        ],
+    )
+
+
+def _execution_counts() -> dict[str, int]:
+    return {
+        "buy_invalid_price": 0,
+        "buy_suspended": 0,
+        "buy_limit_up": 0,
+        "buy_cash": 0,
+        "buy_invalid_risk": 0,
+        "sell_invalid_price": 0,
+        "sell_suspended": 0,
+        "sell_limit_down": 0,
+    }
+
+
+def _can_trade(row: dict, side: str) -> bool:
+    prices = [row.get(name) for name in ("open", "high", "low", "close")]
+    if any(value is None or float(value) <= 0 for value in prices) or float(row.get("volume") or 0) <= 0:
+        return False
+    if max(prices) - min(prices) <= max(abs(float(row["close"])) * 1e-4, 0.01):
+        return not bool(row.get("signal_limit_up" if side == "buy" else "signal_limit_down", False))
+    return True
+
+
+def _blocked_reason(row: dict, side: str) -> str:
+    prices = [row.get(name) for name in ("open", "high", "low", "close")]
+    if any(value is None or float(value) <= 0 for value in prices):
+        return f"{side}_invalid_price"
+    if float(row.get("volume") or 0) <= 0:
+        return f"{side}_suspended"
+    return f"{side}_limit_{'up' if side == 'buy' else 'down'}"
 
 
 def confirmed_fractals(
