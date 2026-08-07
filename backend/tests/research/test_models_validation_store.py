@@ -168,6 +168,7 @@ def test_service_returns_insufficient_data_when_membership_dataset_is_absent(tmp
         service.run_walkforward(_historical_plan())
 
     assert caught.value.code == "INSUFFICIENT_DATA"
+    assert service.store.list() == []
 
 
 def test_etf_plan_rejects_stamp_tax_and_normalizes_symbols():
