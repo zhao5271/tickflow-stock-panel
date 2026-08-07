@@ -157,3 +157,84 @@ def evaluate_research(plan: dict[str, Any], standard: dict[str, Any], personal: 
         "strategy": _strategy_validation(plan, standard),
         "personal": _personal_feasibility(plan, standard, personal),
     }
+
+
+def evaluate_fibonacci_research(matrix: dict[str, Any]) -> dict[str, Any]:
+    quality = matrix.get("data_quality") or {}
+    quality_complete = all(
+        quality.get(key) is True
+        for key in (
+            "membership_complete",
+            "industry_complete",
+            "tradability_complete",
+            "fingerprints_complete",
+        )
+    ) and quality.get("stale") is False
+    combinations = list(matrix.get("combinations") or [])
+    by_key = {
+        (row.get("entry_variant"), row.get("exit_rule")): row
+        for row in combinations
+    }
+    results: list[dict[str, Any]] = []
+    for entry_variant, exit_rule in [key for key in by_key if key[0] != "structure_baseline"]:
+        current = by_key[(entry_variant, exit_rule)]
+        baseline = by_key.get(("structure_baseline", exit_rule))
+        result = {
+            "entry_variant": entry_variant,
+            "exit_rule": exit_rule,
+            "baseline": f"structure_baseline:{exit_rule}",
+        }
+        if not quality_complete or baseline is None:
+            result.update({"result": "insufficient_data", "reasons": ["数据门禁或结构基准不完整"]})
+            results.append(result)
+            continue
+        folds = list(current.get("folds") or [])
+        baseline_folds = list(baseline.get("folds") or [])
+        if len(folds) < 3 or len(baseline_folds) < 3:
+            result.update({"result": "insufficient_data", "reasons": ["有效样本外折次不足 3"]})
+            results.append(result)
+            continue
+        differences: list[float] = []
+        insufficient = False
+        for fold, baseline_fold in zip(folds, baseline_folds):
+            stats = (fold.get("oos") or {}).get("stats") or {}
+            baseline_stats = (baseline_fold.get("oos") or {}).get("stats") or {}
+            if int(stats.get("n_trades", 0) or 0) < 30 or int(baseline_stats.get("n_trades", 0) or 0) < 30:
+                insufficient = True
+                break
+            differences.append(float(stats.get("net_expectancy", 0.0)) - float(baseline_stats.get("net_expectancy", 0.0)))
+        stats = (current.get("final_holdout") or {}).get("stats") or {}
+        baseline_stats = (baseline.get("final_holdout") or {}).get("stats") or {}
+        if int(stats.get("n_trades", 0) or 0) < 30 or int(baseline_stats.get("n_trades", 0) or 0) < 30:
+            insufficient = True
+        if insufficient:
+            result.update({"result": "insufficient_data", "reasons": ["每折及最终保留区间均需至少 30 笔交易"]})
+            results.append(result)
+            continue
+        holdout_difference = float(stats.get("net_expectancy", 0.0)) - float(baseline_stats.get("net_expectancy", 0.0))
+        checks = {
+            "median_excess_expectancy": median(differences) > 0,
+            "positive_fold_ratio": sum(value > 0 for value in differences) / len(differences) >= 0.60,
+            "holdout_excess_expectancy": holdout_difference > 0,
+            "drawdown_not_worse": float(stats.get("max_drawdown", 0.0)) <= float(baseline_stats.get("max_drawdown", 0.0)),
+            "industry_concentration": _contribution_share(stats.get("industry_contribution") or []) <= 0.40,
+            "year_concentration": _contribution_share(stats.get("year_contribution") or []) <= 0.40,
+        }
+        result.update(
+            {
+                "result": "pass" if all(checks.values()) else "fail",
+                "reasons": [name for name, passed in checks.items() if not passed],
+                "checks": checks,
+                "excess_expectancy": differences,
+                "holdout_excess_expectancy": holdout_difference,
+            }
+        )
+        results.append(result)
+    passed = sum(row["result"] == "pass" for row in results)
+    overall = "all_pass" if passed == len(results) else "all_fail" if passed == 0 else "mixed"
+    return {"overall_result": overall, "combinations": results}
+
+
+def _contribution_share(rows: list[dict[str, Any]]) -> float:
+    positive = [float(row.get("net_pnl", 0.0) or 0.0) for row in rows if float(row.get("net_pnl", 0.0) or 0.0) > 0]
+    return max(positive) / sum(positive) if positive else 0.0

@@ -13,8 +13,10 @@ from typing import Any
 
 import polars as pl
 
+from app.backtest.engine import MatcherConfig
 from app.backtest.strategy import StrategyBacktestConfig, StrategyBacktestService
 from app.backtest.walkforward import WalkForwardConfig, WalkForwardService
+from app.research.fibonacci_structure import FibonacciDataError, run_fibonacci_walkforward
 from app.research.historical_universe import (
     HistoricalUniverseError,
     HistoricalUniverseSnapshot,
@@ -22,7 +24,7 @@ from app.research.historical_universe import (
 )
 from app.research.models import ExperimentPlan
 from app.research.store import ResearchStore
-from app.research.validation import evaluate_research
+from app.research.validation import evaluate_fibonacci_research, evaluate_research
 from app.services.screener import PRESET_STRATEGIES, strategy_supports_asset
 
 COST_MODEL_VERSION = "minimum-commission-v1"
@@ -114,13 +116,17 @@ class ResearchService:
             raise ResearchError("EXPERIMENT_INVALID", str(exc)) from exc
 
         resolved = self._resolve_universe(plan)
+        strategy = self._strategy(plan.strategy_id)
+        self._ensure_asset_support(plan, strategy)
+        if plan.strategy_id == "fibonacci_structure_pullback":
+            if resolved.snapshot is None:
+                raise ResearchError("EXPERIMENT_INVALID", "该策略必须使用 historical_index 资产池")
+            return self._run_fibonacci_research(plan, strategy, resolved)
         if resolved.snapshot is not None:
             raise ResearchError(
                 "EXPERIMENT_INVALID",
                 "点时指数资产池只能用于价格结构黄金分割专用研究",
             )
-        strategy = self._strategy(plan.strategy_id)
-        self._ensure_asset_support(plan, strategy)
         standard_kwargs = self._backtest_kwargs(plan, "standard")
         personal_kwargs = self._backtest_kwargs(plan, "personal")
         training_end = plan.period.final_holdout_start - timedelta(days=1)
@@ -191,6 +197,56 @@ class ResearchService:
             "personal": personal,
             "warnings": warnings,
             "validation": validation,
+            "promoted_at": None,
+        }
+        self.store.save(record)
+        return record
+
+    def _run_fibonacci_research(self, plan, strategy, resolved: ResolvedUniverse) -> dict[str, Any]:
+        try:
+            panel = self.engine.load_panel(
+                resolved.symbols,
+                plan.period.start,
+                plan.period.end,
+                columns=[
+                    "symbol", "date", "open", "high", "low", "close", "volume", "atr_14",
+                    "signal_limit_up", "signal_limit_down",
+                ],
+                asset_type=plan.asset_type,
+            )
+            profile = plan.profiles.standard
+            config = MatcherConfig(
+                matching=plan.execution.entry_fill,
+                commission_pct=plan.execution.commission_pct,
+                minimum_commission_amount=profile.minimum_commission_amount,
+                stamp_tax_pct=plan.execution.stamp_tax_pct,
+                slippage_bps=plan.execution.slippage_bps,
+                initial_capital=profile.initial_capital,
+                max_positions=profile.max_positions,
+                lot_size=profile.lot_size,
+            )
+            matrix = run_fibonacci_walkforward(plan, panel, resolved.snapshot, config)
+        except FibonacciDataError as exc:
+            raise ResearchError("INSUFFICIENT_DATA", str(exc)) from exc
+        validation = evaluate_fibonacci_research(matrix)
+        run_id = uuid.uuid4().hex[:12]
+        now = datetime.now(UTC).isoformat()
+        record = {
+            "schema_version": RESEARCH_RECORD_VERSION,
+            "run_id": run_id,
+            "run_type": "walkforward",
+            "created_at": now,
+            "completed_at": now,
+            "status": "completed",
+            "strategy_id": plan.strategy_id,
+            "asset_type": plan.asset_type,
+            "experiment_plan": plan.canonical(),
+            "plan_hash": _canonical_hash(plan.canonical()),
+            "fingerprints": self.fingerprints(plan, strategy, resolved),
+            "asset_snapshot": self._asset_snapshot(plan, resolved),
+            "matrix": matrix,
+            "validation": validation,
+            "warnings": [],
             "promoted_at": None,
         }
         self.store.save(record)

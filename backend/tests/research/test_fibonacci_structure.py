@@ -9,8 +9,10 @@ from app.backtest.engine import MatcherConfig
 from app.research.fibonacci_structure import (
     build_candidates,
     confirmed_fractals,
+    fixed_combinations,
     simulate_combination,
 )
+from app.research.validation import evaluate_fibonacci_research
 
 
 def _bars(high: list[float], low: list[float]) -> pl.DataFrame:
@@ -217,3 +219,94 @@ def test_trade_metrics_costs_and_industry_contribution_are_emitted():
     assert result.costs["stamp_tax"] > 0
     assert result.costs["slippage"] > 0
     assert result.industry_contribution[0]["industry_code"] == "BANK"
+
+
+def _stats(expectancy: float) -> dict:
+    return {
+        "n_trades": 30,
+        "net_expectancy": expectancy,
+        "max_drawdown": 0.10,
+        "industry_contribution": [
+            {"industry_code": "BANK", "net_pnl": 30.0},
+            {"industry_code": "TECH", "net_pnl": 30.0},
+            {"industry_code": "ENERGY", "net_pnl": 30.0},
+        ],
+        "year_contribution": [
+            {"year": "2022", "net_pnl": 30.0},
+            {"year": "2023", "net_pnl": 30.0},
+            {"year": "2024", "net_pnl": 30.0},
+        ],
+    }
+
+
+def _passing_matrix() -> dict:
+    combinations = []
+    for entry_variant, exit_rule in fixed_combinations():
+        expectancy = 0.20 if entry_variant != "structure_baseline" else 0.10
+        combinations.append(
+            {
+                "entry_variant": entry_variant,
+                "exit_rule": exit_rule,
+                "folds": [{"index": index, "oos": {"stats": _stats(expectancy)}} for index in range(3)],
+                "final_holdout": {"stats": _stats(expectancy)},
+            }
+        )
+    return {
+        "matrix_version": "fibonacci_structure_v1",
+        "combinations": combinations,
+        "data_quality": {
+            "membership_complete": True,
+            "industry_complete": True,
+            "tradability_complete": True,
+            "fingerprints_complete": True,
+            "stale": False,
+        },
+    }
+
+
+def _combo(result: dict, entry_variant: str, exit_rule: str) -> dict:
+    return next(
+        row
+        for row in result["combinations"]
+        if row["entry_variant"] == entry_variant and row["exit_rule"] == exit_rule
+    )
+
+
+def test_fixed_matrix_contains_exactly_eight_combinations():
+    assert fixed_combinations() == [
+        ("fib_0.5", "structure_2r"),
+        ("fib_0.5", "atr_trailing"),
+        ("fib_0.705", "structure_2r"),
+        ("fib_0.705", "atr_trailing"),
+        ("fib_0.79", "structure_2r"),
+        ("fib_0.79", "atr_trailing"),
+        ("structure_baseline", "structure_2r"),
+        ("structure_baseline", "atr_trailing"),
+    ]
+
+
+def test_fibonacci_gate_compares_each_combo_with_same_exit_baseline():
+    result = evaluate_fibonacci_research(_passing_matrix())
+    combo = _combo(result, "fib_0.705", "atr_trailing")
+
+    assert combo["result"] == "pass"
+    assert combo["baseline"] == "structure_baseline:atr_trailing"
+
+
+def test_fibonacci_gate_requires_thirty_trades_in_each_valid_fold_and_holdout():
+    matrix = _passing_matrix()
+    _combo(matrix, "fib_0.5", "structure_2r")["folds"][0]["oos"]["stats"]["n_trades"] = 29
+
+    result = evaluate_fibonacci_research(matrix)
+
+    assert _combo(result, "fib_0.5", "structure_2r")["result"] == "insufficient_data"
+
+
+def test_fibonacci_gate_does_not_promote_best_of_eight():
+    matrix = _passing_matrix()
+    _combo(matrix, "fib_0.79", "atr_trailing")["final_holdout"]["stats"]["net_expectancy"] = -0.1
+
+    result = evaluate_fibonacci_research(matrix)
+
+    assert result["overall_result"] == "mixed"
+    assert _combo(result, "fib_0.79", "atr_trailing")["result"] == "fail"

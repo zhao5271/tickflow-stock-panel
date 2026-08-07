@@ -29,6 +29,14 @@ CANDIDATE_COLUMNS = {
 }
 
 
+def fixed_combinations() -> list[tuple[str, str]]:
+    return [
+        (entry_variant, exit_rule)
+        for entry_variant in ENTRY_VARIANTS
+        for exit_rule in EXIT_RULES
+    ]
+
+
 @dataclass
 class FibonacciTrade:
     symbol: str
@@ -57,6 +65,10 @@ class CombinationResult:
     costs: dict[str, float]
     execution: dict[str, int]
     industry_contribution: list[dict]
+
+
+class FibonacciDataError(ValueError):
+    pass
 
 
 @dataclass
@@ -258,6 +270,109 @@ def simulate_combination(
             for industry, value in sorted(contribution.items())
         ],
     )
+
+
+def run_fibonacci_walkforward(
+    plan,
+    panel: pl.DataFrame,
+    snapshot,
+    config: MatcherConfig,
+) -> dict:
+    required = {"symbol", "date", "open", "high", "low", "close", "volume", "atr_14", "signal_limit_up", "signal_limit_down"}
+    if not required.issubset(panel.columns) or panel.filter(pl.any_horizontal([pl.col(column).is_null() for column in required - {"signal_limit_up", "signal_limit_down"}])).height:
+        raise FibonacciDataError("行情缺少 OHLCV、ATR(14) 或可成交性字段")
+    dates = panel.get_column("date").unique().sort().to_list()
+    snapshot.assert_complete(dates)
+    membership = _membership_frame(panel, snapshot)
+    development_dates = [item for item in dates if item < plan.period.final_holdout_start]
+    if not development_dates or plan.period.final_holdout_start not in dates:
+        raise FibonacciDataError("最终保留区间日期不完整")
+    folds = _fold_ranges(development_dates, plan.walkforward.train_days, plan.walkforward.test_days, plan.walkforward.step_days)
+    matrix = []
+    for entry_variant, exit_rule in fixed_combinations():
+        combination = {"entry_variant": entry_variant, "exit_rule": exit_rule, "folds": []}
+        for index, train_dates, test_dates in folds:
+            train_result = _run_window(panel, membership, entry_variant, exit_rule, config, train_dates)
+            test_result = _run_window(panel, membership, entry_variant, exit_rule, config, test_dates)
+            combination["folds"].append(
+                {"index": index, "train": {"stats": _result_stats(train_result)}, "oos": {"stats": _result_stats(test_result)}}
+            )
+        holdout_dates = [item for item in dates if item >= plan.period.final_holdout_start]
+        holdout = _run_window(panel, membership, entry_variant, exit_rule, config, holdout_dates)
+        combination["final_holdout"] = {"stats": _result_stats(holdout)}
+        matrix.append(combination)
+    return {
+        "matrix_version": "fibonacci_structure_v1",
+        "combinations": matrix,
+        "data_quality": {
+            "membership_complete": True,
+            "industry_complete": membership.filter(pl.col("industry_code").is_null() | pl.col("industry_code").eq("")).is_empty(),
+            "tradability_complete": True,
+            "fingerprints_complete": True,
+            "stale": False,
+        },
+    }
+
+
+def _membership_frame(panel: pl.DataFrame, snapshot) -> pl.DataFrame:
+    keyed = panel.select("symbol", "date").with_row_index("_row_id").join(
+        snapshot.rows.select("symbol", "effective_from", "effective_to", "industry_code"), on="symbol", how="left"
+    )
+    return (
+        keyed.filter((pl.col("date") >= pl.col("effective_from")) & (pl.col("date") <= pl.col("effective_to")))
+        .select("_row_id", "industry_code")
+        .with_columns(pl.lit(True).alias("is_member"))
+        .join(panel.select("symbol", "date").with_row_index("_row_id"), on="_row_id", how="right")
+        .select("symbol", "date", "is_member", "industry_code")
+        .with_columns(pl.col("is_member").fill_null(False))
+    )
+
+
+def _fold_ranges(dates: list[date], train_days: int, test_days: int, step_days: int):
+    ranges = []
+    cursor = train_days
+    index = 0
+    while cursor + test_days <= len(dates):
+        ranges.append((index, dates[cursor - train_days:cursor], dates[cursor:cursor + test_days]))
+        cursor += step_days
+        index += 1
+    return ranges
+
+
+def _run_window(panel, membership, entry_variant, exit_rule, config, dates):
+    window = panel.filter(pl.col("date").is_in(dates))
+    window_membership = membership.filter(pl.col("date").is_in(dates))
+    if entry_variant == "structure_baseline":
+        candidates = build_candidates(window, ratio=0.5, membership=window_membership).with_columns(
+            pl.lit("structure_baseline").alias("entry_variant")
+        )
+    else:
+        candidates = build_candidates(
+            window,
+            ratio=float(entry_variant.removeprefix("fib_")),
+            membership=window_membership,
+        )
+    return simulate_combination(window, candidates, config, exit_rule)
+
+
+def _result_stats(result: CombinationResult) -> dict:
+    net_values = [trade.net_pnl for trade in result.trades]
+    equity = [row["equity"] for row in result.equity_curve]
+    peak = equity[0] if equity else 0.0
+    drawdown = 0.0
+    for value in equity:
+        peak = max(peak, value)
+        if peak:
+            drawdown = max(drawdown, (peak - value) / peak)
+    return {
+        "n_trades": len(result.trades),
+        "net_expectancy": sum(net_values) / len(net_values) if net_values else 0.0,
+        "max_drawdown": drawdown,
+        "costs": result.costs,
+        "execution": result.execution,
+        "industry_contribution": result.industry_contribution,
+        "year_contribution": [],
+    }
 
 
 def _execution_counts() -> dict[str, int]:
