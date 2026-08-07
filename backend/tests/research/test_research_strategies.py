@@ -140,3 +140,12 @@ def test_first_batch_strategies_support_stock_and_etf():
     engine = StrategyEngine(lambda target: pl.DataFrame(), strategy_dirs=[builtin_dir])
     for strategy_id in ("rsi_reclaim", "macd_divergence_candle"):
         assert engine.get(strategy_id).meta["asset_types"] == ["stock", "etf"]
+
+
+def test_fibonacci_structure_strategy_is_experimental_only():
+    builtin_dir = Path(__file__).parents[2] / "app" / "strategy" / "builtin"
+    engine = StrategyEngine(lambda target: pl.DataFrame(), strategy_dirs=[builtin_dir])
+
+    strategy = engine.get("fibonacci_structure_pullback")
+
+    assert strategy.meta["promotion_allowed"] is False
